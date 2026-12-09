@@ -3,7 +3,8 @@
 //! by side. BT.709 in full range, which `nv12_to_bgra` undoes on the other side.
 //!
 //! Each invocation does 4 pixels across and 2 down: 2 words of luma, and 1 word holding 2 pairs of
-//! chromas, each the average of its 4 pixels. Pixels past the frame's edge repeat the edge, so the
+//! chromas, each the average of its 4 pixels. A workgroup is 4 of those across and 8 down, 16 pixels by
+//! 16, which the encoder's picture is made of whole. Pixels past the frame's edge repeat the edge, so the
 //! encoder's picture, which is whole 16-pixel blocks, has nothing sharp to code there.
 //!
 //! ```text
@@ -27,9 +28,12 @@ pub fn nv12_size(coded_width: u32, coded_height: u32) -> u64 {
     coded_width as u64 * coded_height as u64 * 3 / 2
 }
 
-/// The workgroups to dispatch
+/// Invocations in a workgroup: 4 by 8, each 4 pixels by 2
+pub const WORKGROUP: [u32; 3] = [4, 8, 1];
+
+/// The workgroups to dispatch: one for each 16 by 16 block of the encoder's picture
 pub fn groups(coded_width: u32, coded_height: u32) -> (u32, u32) {
-    (coded_width / 4, coded_height / 2)
+    (coded_width / 4 / WORKGROUP[0], coded_height / 2 / WORKGROUP[1])
 }
 
 pub fn push_constants(width: u32, height: u32, bgra: bool) -> [u32; 6] {
@@ -44,6 +48,7 @@ pub const CHROMA: [f32; 2] = [1.0 / 1.8556, 1.0 / 1.5748];
 
 pub fn shader() -> Vec<u32> {
     let mut s = Shader::new();
+    s.workgroup(WORKGROUP);
     let frame = s.storage_buffer(0);
     let out = s.storage_buffer(1);
     let uint = s.uint;

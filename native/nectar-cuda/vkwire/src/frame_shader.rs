@@ -89,13 +89,19 @@ pub struct Pass {
     pub groups: [u32; 3],
 }
 
-/// The dispatches for a frame of this size
+/// The transform's workgroups: 4 blocks by 4. A tile is 8 blocks across of luma and 4 of each chroma, so
+/// both passes come in whole workgroups whatever the frame's size.
+pub const TRANSFORM_WORKGROUP: [u32; 3] = [4, 4, 1];
+
+/// The dispatches for a frame of this size. The tile passes have a workgroup a tile, as they're few and
+/// do little but follow what's in memory; the transform has one invocation a block.
 pub fn passes(width: u32, height: u32) -> [Pass; 4] {
     let (across, down) = tiles(width, height);
+    let [x, y, _] = TRANSFORM_WORKGROUP;
     [
         Pass { shader: 0, first_plane: 0, groups: [across, down, 1] },
-        Pass { shader: 1, first_plane: 0, groups: [across * 8, down * 8, 1] },
-        Pass { shader: 1, first_plane: 1, groups: [across * 4, down * 4, 2] },
+        Pass { shader: 1, first_plane: 0, groups: [across * 8 / x, down * 8 / y, 1] },
+        Pass { shader: 1, first_plane: 1, groups: [across * 4 / x, down * 4 / y, 2] },
         Pass { shader: 2, first_plane: 0, groups: [across, down, 1] },
     ]
 }
@@ -240,6 +246,7 @@ fn compare_shader() -> Vec<u32> {
 
 fn transform_shader() -> Vec<u32> {
     let mut s = Shader::new();
+    s.workgroup(TRANSFORM_WORKGROUP);
     let (uint, float, void) = (s.uint, s.float, s.void);
     let c = common(&mut s);
     let zigzag: Vec<u32> = ZIGZAG.iter().map(|&at| at as u32).collect();
@@ -894,10 +901,18 @@ mod tests {
 
     #[test]
     fn every_block_is_visited_once() {
-        let passes = passes(130, 70);
-        assert_eq!(passes[1].groups, [24, 16, 1]);
-        assert_eq!(passes[2].groups, [12, 8, 2]);
-        assert_eq!(passes[2].first_plane, 1);
+        let small = passes(130, 70);
+        let invocations = |pass: &Pass| [0, 1, 2].map(|each| pass.groups[each] * TRANSFORM_WORKGROUP[each]);
+        assert_eq!(invocations(&small[1]), [24, 16, 1]);
+        assert_eq!(invocations(&small[2]), [12, 8, 2]);
+        assert_eq!(small[2].first_plane, 1);
+        // In whole workgroups at every size
+        for (width, height) in [(1, 1), (63, 65), (130, 70), (1920, 1080), (2560, 1440)] {
+            let (across, down) = tiles(width, height);
+            let [luma, chroma] = [passes(width, height)[1], passes(width, height)[2]];
+            assert_eq!(invocations(&luma), [across * 8, down * 8, 1]);
+            assert_eq!(invocations(&chroma), [across * 4, down * 4, 2]);
+        }
         assert_eq!(work_size(64, 64), 4 + 96 * 34 * 4);
     }
 }

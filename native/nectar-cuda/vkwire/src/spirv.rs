@@ -135,6 +135,8 @@ pub struct Shader {
     constants: HashMap<(Id, u32), Id>,
     invocation_id: Id,
     entry: Id,
+    /// Invocations in a workgroup, across, down and deep
+    workgroup: [u32; 3],
     pub void: Id,
     pub boolean: Id,
     pub uint: Id,
@@ -144,7 +146,7 @@ pub struct Shader {
 
 impl Shader {
     pub fn new() -> Self {
-        let mut shader = Shader { next: 1, ..Shader::default() };
+        let mut shader = Shader { next: 1, workgroup: [1, 1, 1], ..Shader::default() };
         shader.glsl = shader.id();
         shader.void = shader.type_of(OP_TYPE_VOID, &[]);
         shader.boolean = shader.type_of(OP_TYPE_BOOL, &[]);
@@ -601,7 +603,17 @@ impl Shader {
         self.value(returns, OP_FUNCTION_CALL, &words)
     }
 
-    /// Defines the entry point, of one invocation per workgroup
+    /// How many invocations a workgroup has each way: 1 by 1 by 1 unless this says otherwise. A GPU runs
+    /// invocations 32 or so at a time, and fills those groups only from one workgroup, so a workgroup of
+    /// one leaves most of it idle. Older GPUs pay most: the RTX 2070 Super took 15 ms over frame_shader.rs's
+    /// transform with workgroups of one, against 0.9 ms on an RTX 5070. `invocation` still counts across
+    /// the whole dispatch, so a shader doesn't change, but a dispatch has to be in whole workgroups.
+    pub fn workgroup(&mut self, size: [u32; 3]) {
+        assert!(size.iter().all(|&each| each > 0));
+        self.workgroup = size;
+    }
+
+    /// Defines the entry point
     pub fn main(&mut self, body: impl FnOnce(&mut Self)) {
         self.entry = self.function(self.void, &[], |s, _| {
             body(s);
@@ -624,7 +636,8 @@ impl Shader {
             entry.push(self.invocation_id);
         }
         instruction(&mut words, OP_ENTRY_POINT, &entry);
-        instruction(&mut words, OP_EXECUTION_MODE, &[self.entry, 17, 1, 1, 1]);
+        let [x, y, z] = self.workgroup;
+        instruction(&mut words, OP_EXECUTION_MODE, &[self.entry, 17, x, y, z]);
         words.extend_from_slice(&self.decorations);
         words.extend_from_slice(&self.globals);
         words.extend_from_slice(&self.functions);
