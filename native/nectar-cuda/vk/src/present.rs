@@ -72,6 +72,9 @@ const MAX_IMAGES: usize = 8;
 
 /// The largest frames the decoder Windows comes with takes
 const LARGEST_VIDEO: (u32, u32) = (4096, 2304);
+/// How long a frame sent by datagram may take to be whole after the lender's answer, before it counts as
+/// lost: twice as long as frames have lately, and a little more, within these
+const DATAGRAM_WAIT: (Duration, Duration) = (Duration::from_millis(5), Duration::from_millis(100));
 
 /// What present needs to know about a device
 #[derive(Clone)]
@@ -267,39 +270,174 @@ struct VideoCoder {
     sets: Vec<VkDescriptorSet>,
     /// The next frame has to be one that needs none before it
     need_key: AtomicBool,
+    /// Where frames come by datagram, if they do
+    frames: Option<Arc<crate::datagrams::Frames>>,
+}
+
+/// The least a step has taken lately, so that only what's over it counts against the quality
+#[derive(Default)]
+struct Floor(f64);
+
+impl Floor {
+    /// How much longer this took than the quickest have lately, which is the part a picture's quality can
+    /// change: a finer picture has more bits to write and to read. The rest is what a picture of this size
+    /// takes however coarse, or a busy computer, and bringing the quality down for those gains nothing.
+    /// Flat 2560x1440 frames took 11 ms each to decode at any quality, and an RTX 2070 Super 10 ms to
+    /// encode a 1924x1061 one; counting all of it took them to the coarsest there is. The floor creeps up
+    /// by a hundredth a picture, so it follows a computer getting busier, and comes down at once.
+    fn over(&mut self, took: Duration) -> Duration {
+        let took = took.as_secs_f64();
+        self.0 = if self.0 == 0.0 { took } else { (self.0 * 1.01).min(took) };
+        Duration::from_secs_f64(took - self.0)
+    }
+}
+
+/// A decoder of frames: this computer's own GPU where it can (local_video.rs), as it's quicker over detailed
+/// pictures and leaves the CPU to the program; Media Foundation's on the CPU otherwise, after any failure,
+/// or with NECTAR_VK_GPU_DECODE=0
+/// A GPU decoder whose swapchain went, kept with the window it showed on and the size: its last picture
+/// stays on the window, which goes white without its swapchain, and the next swapchain on that window
+/// takes it, as programs make one again whenever their window changes
+#[cfg(windows)]
+type Parked = (usize, u32, u32, Box<crate::local_video::LocalDecoder>);
+#[cfg(windows)]
+static PARKED: Mutex<Option<Parked>> = Mutex::new(None);
+
+/// The parked decoder, if it's for this window: of this size, or of another and then gone, as a window
+/// takes one swapchain at a time
+#[cfg(windows)]
+fn unpark(window: usize, width: u32, height: u32) -> Option<Box<crate::local_video::LocalDecoder>> {
+    let mut parked = PARKED.lock().unwrap_or_else(|p| p.into_inner());
+    if !parked.as_ref().is_some_and(|parked| parked.0 == window) {
+        return None;
+    }
+    let (_, was_width, was_height, decoder) = parked.take()?;
+    drop(parked);
+    (was_width == width && was_height == height).then_some(decoder)
+}
+
+enum Pictures {
+    Cpu(Decoder),
+    #[cfg(windows)]
+    Gpu(Box<crate::local_video::LocalDecoder>),
+}
+
+impl Pictures {
+    /// Decodes a frame: whether a picture came out, and whether the decoder has shown it on the window itself
+    /// rather than putting it in `shown`
+    fn decode(&mut self, coded: &[u8], shown: &mut [u8]) -> Result<(bool, bool), String> {
+        match self {
+            Pictures::Cpu(decoder) => Ok((decoder.decode(coded, shown)?, false)),
+            #[cfg(windows)]
+            Pictures::Gpu(decoder) => decoder.show(coded, shown),
+        }
+    }
+
+    /// How long it has spent decoding, and turning pictures into the window's colours
+    fn times(&self) -> (Duration, Duration) {
+        match self {
+            Pictures::Cpu(decoder) => (decoder.decoding, decoder.colours),
+            #[cfg(windows)]
+            Pictures::Gpu(decoder) => (decoder.decoding(), Duration::ZERO),
+        }
+    }
+
+    /// One on the GPU, if there is one and it hasn't failed; Media Foundation's otherwise
+    fn new(width: u32, height: u32, gpu_failed: &mut bool, window: &Window) -> Result<Pictures, String> {
+        #[cfg(windows)]
+        if !*gpu_failed && !std::env::var("NECTAR_VK_GPU_DECODE").is_ok_and(|value| value == "0") {
+            // NECTAR_VK_GPU_SHOW=0 leaves the drawing to GDI
+            let showing = if std::env::var("NECTAR_VK_GPU_SHOW").is_ok_and(|value| value == "0") { ptr::null_mut() } else { window.handle() };
+            let parked = unpark(window.handle() as usize, width, height).filter(|_| !showing.is_null());
+            if let Some(decoder) = parked {
+                return Ok(Pictures::Gpu(decoder));
+            }
+            match crate::local_video::LocalDecoder::open(width, height, showing) {
+                Ok(decoder) => {
+                    crate::log(&format!("frames of {width}x{height} decode on this computer's {}", decoder.name));
+                    return Ok(Pictures::Gpu(Box::new(decoder)));
+                }
+                Err(error) => {
+                    *gpu_failed = true;
+                    crate::log(&format!("frames decode on the CPU, as this computer's GPU can't: {error}"));
+                }
+            }
+        }
+        let _ = (gpu_failed, window);
+        // Nothing parked may cover what GDI draws
+        #[cfg(windows)]
+        drop(unpark(window.handle() as usize, 0, 0));
+        Decoder::new(width, height).map(Pictures::Cpu)
+    }
+
+    fn on_gpu(&self) -> bool {
+        !matches!(self, Pictures::Cpu(_))
+    }
 }
 
 /// What the drawing thread decodes video with. The decoder belongs to that thread.
 struct Showing {
-    decoder: Option<Decoder>,
+    decoder: Option<Pictures>,
+    /// The GPU's decoder failed once, so the CPU's decodes from here on
+    gpu_failed: bool,
     /// Pictures are no use until one comes that needs none before it
     waiting_for_key: bool,
     complaints: u32,
-    /// The least a picture has taken to decode lately, in seconds
-    floor: f64,
+    /// Of the lender's encoding, and of decoding here
+    encoding: Floor,
+    decoding: Floor,
+    /// Frames that came by datagram too damaged to put back together, for the log
+    lost: u32,
+    /// How long after the lender's answer frames by datagram have been whole, lately
+    late: Duration,
+    /// The window and size, for parking a decoder that shows on it when this goes
+    #[cfg_attr(not(windows), allow(dead_code))]
+    window: usize,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    size: (u32, u32),
+}
+
+impl Drop for Showing {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(Pictures::Gpu(decoder)) = self.decoder.take()
+            && decoder.on_window()
+        {
+            let before = PARKED.lock().unwrap_or_else(|p| p.into_inner()).replace((self.window, self.size.0, self.size.1, decoder));
+            drop(before);
+        }
+    }
 }
 
 impl Showing {
-    /// How much longer a picture took to decode than the quickest have lately, which is the part its
-    /// quality can change: a finer picture has more bits to read. The rest is what a picture of this size
-    /// takes however coarse, or a busy computer, and bringing the quality down for those gains nothing:
-    /// flat 2560x1440 frames took 11 ms each at any quality, and counting all of it took them to the
-    /// coarsest there is. The floor creeps up by a hundredth a picture, so it follows a computer getting
-    /// busier, and comes down at once.
-    fn over_floor(&mut self, took: Duration) -> Duration {
-        let took = took.as_secs_f64();
-        self.floor = if self.floor == 0.0 { took } else { (self.floor * 1.01).min(took) };
-        Duration::from_secs_f64(took - self.floor)
+    fn new(window: &Window, width: u32, height: u32) -> Self {
+        Showing {
+            decoder: None,
+            gpu_failed: false,
+            waiting_for_key: true,
+            complaints: 0,
+            encoding: Floor::default(),
+            decoding: Floor::default(),
+            lost: 0,
+            late: Duration::from_millis(20),
+            #[cfg(windows)]
+            window: window.handle() as usize,
+            #[cfg(not(windows))]
+            window: { let _ = window; 0 },
+            size: (width, height),
+        }
     }
 
-    /// Decodes a picture into `shown`. Returns whether there's a new picture to show.
-    fn picture(&mut self, video: &VideoCoder, key: bool, coded: &[u8], shown: &mut [u8], width: u32, height: u32) -> bool {
+    /// Decodes a picture into `shown`, or onto the window itself. Returns whether there's a new picture, and
+    /// whether it's on the window already.
+    #[allow(clippy::too_many_arguments)]
+    fn picture(&mut self, video: &VideoCoder, key: bool, coded: &[u8], shown: &mut [u8], width: u32, height: u32, window: &Window) -> (bool, bool) {
         if self.waiting_for_key && !key {
-            return false;
+            return (false, false);
         }
         let outcome = match &mut self.decoder {
             Some(decoder) => decoder.decode(coded, shown),
-            None => Decoder::new(width, height).and_then(|mut decoder| {
+            None => Pictures::new(width, height, &mut self.gpu_failed, window).and_then(|mut decoder| {
                 let outcome = decoder.decode(coded, shown);
                 self.decoder = Some(decoder);
                 outcome
@@ -311,7 +449,10 @@ impl Showing {
                 picture
             }
             Err(error) => {
-                // A new decoder, and a picture it can start from
+                // A new decoder, and a picture it can start from; the CPU's, if the GPU's was the one that failed
+                if self.decoder.as_ref().is_some_and(Pictures::on_gpu) {
+                    self.gpu_failed = true;
+                }
                 self.decoder = None;
                 self.waiting_for_key = true;
                 video.need_key.store(true, Ordering::Relaxed);
@@ -319,7 +460,7 @@ impl Showing {
                     self.complaints += 1;
                     crate::log(&format!("a frame's picture couldn't be decoded: {error}"));
                 }
-                false
+                (false, false)
             }
         }
     }
@@ -381,9 +522,14 @@ fn memory_barrier(source: VkAccessFlags, target: VkAccessFlags) -> VkMemoryBarri
     VkMemoryBarrier { sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER, pNext: ptr::null(), srcAccessMask: source, dstAccessMask: target }
 }
 
-/// Asks the lender for frames of this size as video. Returns the stream's key and the queue family that
-/// encodes, if both ends can: the lender's card has an encoder, and this computer a decoder.
-fn open_video(connection: &connection::Connection, device: VkDevice, width: u32, height: u32) -> Option<(u64, u32)> {
+/// What a stream of video frames is: its key, the lender's queue family that encodes, and where its
+/// frames come by datagram, if they do
+type VideoStream = (u64, u32, Option<Arc<crate::datagrams::Frames>>);
+
+/// Asks the lender for frames of this size as video, by datagram where it can (NECTAR_VK_UDP=0 keeps them
+/// on the connection). Returns the stream, if both ends can: the lender's card has an encoder, and this
+/// computer a decoder.
+fn open_video(connection: &connection::Connection, device: VkDevice, width: u32, height: u32) -> Option<VideoStream> {
     if std::env::var("NECTAR_VK_FRAME_CODER").is_ok_and(|coder| coder == "cpu" || coder == "tiles") {
         return None;
     }
@@ -410,10 +556,22 @@ fn open_video(connection: &connection::Connection, device: VkDevice, width: u32,
         }
     }
     let key = objects::new_id();
+    let frames = if std::env::var("NECTAR_VK_UDP").is_ok_and(|value| value == "0") {
+        None
+    } else {
+        connection.peer.and_then(|lender| crate::datagrams::Frames::open(lender).ok())
+    };
     let mut w = Writer::new();
     w.u64(key).u64(unsafe { objects::id_of(device as u64) }).u32(width).u32(height);
-    let family = match connection.ask(VIDEO_OPEN, w.as_slice()) {
-        Ok(answer) if answer.result == 0 => answer.outputs().u32().ok(),
+    match &frames {
+        Some(frames) => w.u8(1).u32(frames.tag).u64(frames.token),
+        None => w.u8(0).u32(0).u64(0),
+    };
+    let (family, by_datagram) = match connection.ask(VIDEO_OPEN, w.as_slice()) {
+        Ok(answer) if answer.result == 0 => {
+            let mut outputs = answer.outputs();
+            (outputs.u32().ok(), outputs.u8().unwrap_or(0) == 1)
+        }
         Ok(answer) => {
             say(&format!("come as tiles, as the lender has no video encoder for them ({})", answer.result as i64 as i32));
             return None;
@@ -423,12 +581,18 @@ fn open_video(connection: &connection::Connection, device: VkDevice, width: u32,
             return None;
         }
     };
-    say("come as H.264 from the lender's encoder");
-    Some((key, family?))
+    let frames = frames.filter(|frames| {
+        if !by_datagram {
+            frames.close();
+        }
+        by_datagram
+    });
+    say(if frames.is_some() { "come as H.264 from the lender's encoder, by datagram" } else { "come as H.264 from the lender's encoder" });
+    Some((key, family?, frames))
 }
 
 /// Sets up the shader that makes NV12; `outputs` are the slots' buffers
-unsafe fn create_video_coder(device: VkDevice, physical: VkPhysicalDevice, key: u64, width: u32, height: u32, outputs: &[VkBuffer]) -> Result<VideoCoder, VkResult> {
+unsafe fn create_video_coder(device: VkDevice, physical: VkPhysicalDevice, (key, frames): (u64, Option<Arc<crate::datagrams::Frames>>), width: u32, height: u32, outputs: &[VkBuffer]) -> Result<VideoCoder, VkResult> {
     let frame_size = width as u64 * height as u64 * 4;
     let (coded_width, coded_height) = video_shader::coded_size(width, height);
     let nv12_size = video_shader::nv12_size(coded_width, coded_height);
@@ -563,7 +727,7 @@ unsafe fn create_video_coder(device: VkDevice, physical: VkPhysicalDevice, key: 
             crate::own_work(|| generated::vkUpdateDescriptorSets(device, 2, writes.as_ptr(), 0, ptr::null()));
             sets.push(set);
         }
-        Ok(VideoCoder { key, frame, set_layout, layout, pipeline, descriptor_pool, sets, need_key: AtomicBool::new(false) })
+        Ok(VideoCoder { key, frame, set_layout, layout, pipeline, descriptor_pool, sets, need_key: AtomicBool::new(false), frames })
     }
 }
 
@@ -796,7 +960,7 @@ unsafe fn create_swapchain(device: VkDevice, info: &VkSwapchainCreateInfoKHR) ->
         let as_video = if on_gpu { open_video(&connection, device, width, height) } else { None };
         // The encoder reads the frames' NV12 from its own queue family
         let mut sharing = families.clone();
-        sharing.extend(as_video.map(|(_, encodes)| encodes));
+        sharing.extend(as_video.as_ref().map(|(_, encodes, _)| *encodes));
         sharing.sort_unstable();
         sharing.dedup();
         let shared = as_video.is_some() && sharing.len() > 1;
@@ -853,12 +1017,13 @@ unsafe fn create_swapchain(device: VkDevice, info: &VkSwapchainCreateInfoKHR) ->
             slots.push(Slot { buffer, memory, fence });
         }
         let outputs: Vec<VkBuffer> = slots.iter().map(|slot| slot.buffer).collect();
+        let asked_video = as_video.is_some();
         let video = match as_video {
-            Some((key, _)) => Some(create_video_coder(device, physical, key, width, height, &outputs)?),
+            Some((key, _, frames)) => Some(create_video_coder(device, physical, (key, frames), width, height, &outputs)?),
             None => None,
         };
         let gpu = if on_gpu && video.is_none() { Some(create_gpu_coder(device, physical, width, height, &outputs)?) } else { None };
-        if as_video.is_none() && !on_gpu && (logging() || std::env::var_os("NECTAR_VK_STATS").is_some()) {
+        if !asked_video && !on_gpu && (logging() || std::env::var_os("NECTAR_VK_STATS").is_some()) {
             crate::log(&format!("frames of {width}x{height} are coded on the lender's CPU"));
         }
         let mut queue: VkQueue = mem::zeroed();
@@ -897,7 +1062,7 @@ unsafe fn create_swapchain(device: VkDevice, info: &VkSwapchainCreateInfoKHR) ->
             let mut stages = Stages::default();
             let mut since = Instant::now();
             let mut before = Totals::now();
-            let mut showing = Showing { decoder: None, waiting_for_key: true, complaints: 0, floor: 0.0 };
+            let mut showing = Showing::new(&drawing.window, drawing.width, drawing.height);
             let mut decoded_before = (Duration::ZERO, Duration::ZERO);
             for job in received {
                 let (asked, waited) = (job.asked, job.waited);
@@ -925,13 +1090,16 @@ unsafe fn create_swapchain(device: VkDevice, info: &VkSwapchainCreateInfoKHR) ->
                     let limit = drawing.state.lock().unwrap_or_else(|p| p.into_inner()).limit;
                     // Of video's decoding: the decoder itself, and turning its picture into the window's colours
                     let video = showing.decoder.as_ref().map_or(String::new(), |decoder| {
-                        let now = (decoder.decoding, decoder.colours);
+                        let now = decoder.times();
                         let per_frame = |now: Duration, before: Duration| now.saturating_sub(before).as_secs_f64() * 1000.0 / frames.max(1) as f64;
                         let said = format!(", video's decoder {:.1} ms and colours {:.1} ms", per_frame(now.0, decoded_before.0), per_frame(now.1, decoded_before.1));
                         decoded_before = now;
                         said
                     });
-                    crate::log(&format!("{}, up to {limit} frames on their way{video}", stages.report(frames, since.elapsed(), bytes, quality, &before, &now)));
+                    // Frames by datagram that couldn't be put back together, since the last line
+                    let lost = mem::take(&mut showing.lost);
+                    let lost = if lost > 0 { format!(", {lost} lost by datagram") } else { String::new() };
+                    crate::log(&format!("{}, up to {limit} frames on their way{video}{lost}", stages.report(frames, since.elapsed(), bytes, quality, &before, &now)));
                     before = now;
                     frames = 0;
                     bytes = 0;
@@ -1291,6 +1459,9 @@ impl Swapchain {
                 .u64(self.slots[slot].fence)
                 .u32(self.quality.load(Ordering::Relaxed))
                 .u8(video.need_key.swap(false, Ordering::Relaxed) as u8);
+            // The share of datagrams lost lately, for the lender's parity
+            let loss = video.frames.as_ref().map_or(u16::MAX, |frames| frames.loss());
+            w.u32(loss as u32);
             return connection.ask_later(VIDEO_FRAME, w.as_slice());
         }
         w.u64(self.slots[0].memory)
@@ -1317,27 +1488,70 @@ impl Swapchain {
                 let lender = Duration::from_micros(outputs.u32().unwrap_or(0) as u64);
                 let coding = Duration::from_micros(outputs.u32().unwrap_or(0) as u64);
                 let key = self.video.is_some() && outputs.u8().unwrap_or(0) != 0;
-                let coded = outputs.bytes().unwrap_or_default();
-                bytes = coded.len();
+                // A video frame's bytes follow, or it went by datagram
+                let by_datagram = self.video.is_some() && outputs.u8().unwrap_or(0) == 1;
+                let by_datagram = by_datagram.then(|| (outputs.u32().unwrap_or(0), outputs.u32().unwrap_or(0)));
+                // How long the frame's bytes took to cross: by datagram, from the first to the one that made it whole
+                let mut crossing = answer.crossing;
+                let carried = match (by_datagram, self.video.as_ref().and_then(|video| video.frames.as_ref())) {
+                    (Some((frame, length)), Some(frames)) => {
+                        bytes = length as usize;
+                        let allowed = (showing.late * 2 + Duration::from_millis(3)).clamp(DATAGRAM_WAIT.0, DATAGRAM_WAIT.1);
+                        let whole = frames.wait(frame, came + allowed);
+                        // How late frames come after the answer, lately: it fades, and a frame lost
+                        // doubles it, in case it was only late
+                        showing.late = match whole {
+                            Some(_) => came.elapsed().max(showing.late.mul_f64(0.95)),
+                            None => (showing.late * 2).min(DATAGRAM_WAIT.1),
+                        };
+                        whole.map(|(bytes, spread)| {
+                            crossing = crossing.max(spread);
+                            bytes
+                        })
+                    }
+                    (Some(_), None) => None,
+                    (None, _) => {
+                        let coded = outputs.bytes().unwrap_or_default().to_vec();
+                        bytes = coded.len();
+                        Some(coded)
+                    }
+                };
+                let Some(carried) = carried else {
+                    // Lost on the way: the pictures after it are coded against it
+                    if let Some(video) = &self.video {
+                        showing.waiting_for_key = true;
+                        video.need_key.store(true, Ordering::Relaxed);
+                    }
+                    showing.lost += 1;
+                    return self.release(image, slot, bytes, None);
+                };
+                let coded = carried.as_slice();
                 stages.lender += lender.as_secs_f64();
                 stages.coding += coding.as_secs_f64();
-                stages.crossing += answer.crossing.as_secs_f64();
+                stages.crossing += crossing.as_secs_f64();
                 stages.trip += (came - asked).saturating_sub(lender).saturating_sub(answer.crossing).as_secs_f64();
-                cost = Some(answer.crossing.max(coding));
+                // The card's encoder takes much the same time over a picture at any quality
+                let coding = if self.video.is_some() { showing.encoding.over(coding) } else { coding };
+                // A large frame takes longer to cross, by datagram or not, which a lower quality shortens
+                cost = Some(crossing.max(coding));
                 let picture = match &self.video {
-                    Some(video) => showing.picture(video, key, coded, shown, self.width, self.height),
-                    None => frame::decode(coded, shown, self.width, self.height),
+                    Some(video) => showing.picture(video, key, coded, shown, self.width, self.height, &self.window),
+                    None => (frame::decode(coded, shown, self.width, self.height), false),
                 };
+                let (picture, on_window) = picture;
                 // A video picture takes longer to decode the finer it is, on the one thread that draws, so
                 // that counts with what quality can change. The other coder's decoding barely follows it.
                 if self.video.is_some() && picture {
-                    let over = showing.over_floor(came.elapsed());
+                    let over = showing.decoding.over(came.elapsed());
                     cost = cost.map(|cost| cost.max(over));
                 }
                 if picture {
                     let decoded = Instant::now();
                     stages.decode += (decoded - came).as_secs_f64();
-                    unsafe { self.window.show(shown.as_ptr(), self.width, self.height) };
+                    // Unless the GPU has put it on the window itself
+                    if !on_window {
+                        unsafe { self.window.show(shown.as_ptr(), self.width, self.height) };
+                    }
                     stages.show += decoded.elapsed().as_secs_f64();
                 }
             }
@@ -1352,6 +1566,11 @@ impl Swapchain {
                 }
             }
         }
+        self.release(image, slot, bytes, cost)
+    }
+
+    /// The image and the slot are free again, as the frame is done with
+    fn release(&self, image: usize, slot: usize, bytes: usize, cost: Option<Duration>) -> (usize, Option<Duration>) {
         unsafe { generated::vkResetFences(self.device, 1, &self.slots[slot].fence) };
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.held[image] = false;
@@ -1570,6 +1789,9 @@ pub unsafe extern "system" fn vkDestroySwapchainKHR(device: VkDevice, handle: Vk
     unsafe {
         // The lender's encoder goes first, as it reads the slots' buffers
         if let Some(video) = &swapchain.video {
+            if let Some(frames) = &video.frames {
+                frames.close();
+            }
             let mut w = Writer::new();
             w.u64(video.key);
             let _ = connection::get().map(|connection| connection.ask(VIDEO_CLOSE, w.as_slice()));
@@ -1869,24 +2091,39 @@ mod tests {
     }
 
     #[test]
-    fn only_decoding_time_that_quality_can_change_counts() {
-        let mut showing = Showing { decoder: None, waiting_for_key: true, complaints: 0, floor: 0.0 };
+    fn only_time_that_quality_can_change_counts() {
+        let mut floor = Floor::default();
         let ms = |ms: f64| Duration::from_secs_f64(ms / 1000.0);
         // Pictures that take 11 ms however coarse cost nothing
         for _ in 0..50 {
-            assert!(showing.over_floor(ms(11.0)) < ms(0.2));
+            assert!(floor.over(ms(11.0)) < ms(0.2));
         }
         // Fine ones with a lot to read cost what they take over that
-        let over = showing.over_floor(ms(18.0));
+        let over = floor.over(ms(18.0));
         assert!(over > ms(6.5) && over < ms(7.5), "{over:?}");
         // A busier computer stops counting after a while
         for _ in 0..100 {
-            showing.over_floor(ms(18.0));
+            floor.over(ms(18.0));
         }
-        assert!(showing.over_floor(ms(18.0)) < ms(0.2));
+        assert!(floor.over(ms(18.0)) < ms(0.2));
         // And a quieter one counts from where it is at once
-        assert!(showing.over_floor(ms(5.0)) < ms(0.01));
-        assert!(showing.over_floor(ms(7.0)) > ms(1.9));
+        assert!(floor.over(ms(5.0)) < ms(0.01));
+        assert!(floor.over(ms(7.0)) > ms(1.9));
+    }
+
+    #[test]
+    fn video_that_takes_long_however_coarse_keeps_its_quality() {
+        // 88 frames a second, each 10 ms to encode at any quality: the old rule took it to the coarsest
+        let (mut pacing, mut floor) = (Pacing::default(), Floor::default());
+        let start = Instant::now();
+        let mut quality = 75;
+        for frame in 0..600u32 {
+            let asked = start + Duration::from_micros(frame as u64 * 11_364);
+            let cost = floor.over(Duration::from_millis(10));
+            pacing.frame(asked, cost, Duration::ZERO);
+            quality = pacing.next_quality(quality);
+        }
+        assert!(quality >= 75, "{quality}");
     }
 
     #[test]

@@ -246,6 +246,85 @@ pub struct VkVideoEncodeH264DpbSlotInfoKHR {
     pub pStdReferenceInfo: *const StdVideoEncodeH264ReferenceInfo,
 }
 
+// ---- Decoding ----
+
+pub const DECODE_PICTURE_IS_INTRA: u32 = 1 << 1;
+pub const DECODE_PICTURE_IDR: u32 = 1 << 2;
+pub const DECODE_PICTURE_IS_REFERENCE: u32 = 1 << 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct StdVideoDecodeH264PictureInfo {
+    pub flags: u32,
+    pub seq_parameter_set_id: u8,
+    pub pic_parameter_set_id: u8,
+    pub reserved1: u8,
+    pub reserved2: u8,
+    pub frame_num: u16,
+    pub idr_pic_id: u16,
+    pub PicOrderCnt: [i32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct StdVideoDecodeH264ReferenceInfo {
+    pub flags: u32,
+    pub FrameNum: u16,
+    pub reserved: u16,
+    pub PicOrderCnt: [i32; 2],
+}
+
+#[repr(C)]
+pub struct VkVideoDecodeH264ProfileInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub stdProfileIdc: u32,
+    pub pictureLayout: u32,
+}
+
+#[repr(C)]
+pub struct VkVideoDecodeH264CapabilitiesKHR {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub maxLevelIdc: u32,
+    pub fieldOffsetGranularity: [i32; 2],
+}
+
+#[repr(C)]
+pub struct VkVideoDecodeH264SessionParametersAddInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub stdSPSCount: u32,
+    pub pStdSPSs: *const StdVideoH264SequenceParameterSet,
+    pub stdPPSCount: u32,
+    pub pStdPPSs: *const StdVideoH264PictureParameterSet,
+}
+
+#[repr(C)]
+pub struct VkVideoDecodeH264SessionParametersCreateInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub maxStdSPSCount: u32,
+    pub maxStdPPSCount: u32,
+    pub pParametersAddInfo: *const VkVideoDecodeH264SessionParametersAddInfoKHR,
+}
+
+#[repr(C)]
+pub struct VkVideoDecodeH264PictureInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub pStdPictureInfo: *const StdVideoDecodeH264PictureInfo,
+    pub sliceCount: u32,
+    pub pSliceOffsets: *const u32,
+}
+
+#[repr(C)]
+pub struct VkVideoDecodeH264DpbSlotInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub pStdReferenceInfo: *const StdVideoDecodeH264ReferenceInfo,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +353,13 @@ mod tests {
         assert_eq!(size_of::<StdVideoEncodeH264ReferenceInfo>(), 24);
         assert_eq!(size_of::<VkVideoEncodeH264PictureInfoKHR>(), 48);
         assert_eq!(size_of::<VkVideoEncodeH264NaluSliceInfoKHR>(), 32);
+        assert_eq!(size_of::<StdVideoDecodeH264PictureInfo>(), 20);
+        assert_eq!(offset_of!(StdVideoDecodeH264PictureInfo, frame_num), 8);
+        assert_eq!(offset_of!(StdVideoDecodeH264PictureInfo, PicOrderCnt), 12);
+        assert_eq!(size_of::<StdVideoDecodeH264ReferenceInfo>(), 16);
+        assert_eq!(size_of::<VkVideoDecodeH264ProfileInfoKHR>(), 24);
+        assert_eq!(size_of::<VkVideoDecodeH264CapabilitiesKHR>(), 32);
+        assert_eq!(size_of::<VkVideoDecodeH264PictureInfoKHR>(), 40);
+        assert_eq!(offset_of!(VkVideoDecodeH264PictureInfoKHR, pSliceOffsets), 32);
     }
 }

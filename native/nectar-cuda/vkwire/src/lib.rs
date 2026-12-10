@@ -15,6 +15,7 @@ pub mod descriptor_copies;
 pub mod frame;
 pub mod frame_shader;
 pub mod h264;
+pub mod h264_parse;
 #[cfg(windows)]
 pub mod video_decode;
 /// Where no decoder of the system's is used yet, there's none, and frames come the other way
@@ -35,6 +36,7 @@ pub mod video_decode {
         }
     }
 }
+pub mod video_decode_vk;
 pub mod video_encode;
 pub mod video_shader;
 pub mod spirv;

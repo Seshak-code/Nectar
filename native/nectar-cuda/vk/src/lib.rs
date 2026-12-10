@@ -17,7 +17,10 @@
 
 mod connection;
 mod copies;
+mod datagrams;
 mod later;
+#[cfg(windows)]
+mod local_video;
 mod uploads;
 mod descriptors;
 mod generated;

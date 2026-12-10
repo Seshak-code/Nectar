@@ -19,6 +19,7 @@
 //! [--cache-limit-gb <size, 0 for none>] [--cuda-driver <library>]
 
 mod cache;
+mod datagrams;
 mod generated;
 mod lend;
 mod vulkan;
@@ -1263,6 +1264,7 @@ fn main() {
         eprintln!("cannot listen on {listen}: {error}");
         std::process::exit(1);
     });
+    datagrams::start(&listen);
     match &cuda {
         Some(driver) => eprintln!(
             "nectar-server listening on {listen} ({} of {} CUDA driver functions found)",

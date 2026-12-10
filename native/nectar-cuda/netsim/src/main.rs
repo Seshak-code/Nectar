@@ -8,6 +8,9 @@
 //!   nectar-netsim check 127.0.0.1:43300     measures it as a borrower would
 //!   nectar-netsim profiles                  lists the profiles
 //!
+//! Datagrams to --listen go to the same port of --to, and the lender's answers back to whoever sent the
+//! last, through the same air: frames as video go that way. --udp-loss <percent> loses that many more.
+//!
 //! Point a program at --listen with NECTAR_VK_SERVER or NECTAR_CUDA_SERVER. Nectar treats loopback
 //! as no network, so give it NECTAR_VK_KEEP_UPLOADS=1, NECTAR_VK_PACK=1 and NECTAR_CUDA_KEEP_UPLOADS=1 to act as it
 //! does over Wi-Fi.
@@ -17,9 +20,10 @@
 
 mod model;
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, process, thread};
@@ -122,7 +126,93 @@ fn direction(from: TcpStream, to: TcpStream, air: &Arc<Air>, up: bool) {
     thread::spawn(move || write_side(to, writing));
 }
 
-fn proxy(listen: &str, target: &str, air: Arc<Air>) -> std::io::Result<()> {
+/// Datagrams waiting to arrive: when, which way, and the bytes
+type Due = Reverse<(Instant, bool, Vec<u8>)>;
+
+/// Relays datagrams both ways through the air: up to `target` from whoever last sent to `listen`, down to them
+fn relay(listen: &str, target: &str, air: Arc<Air>, extra_loss: f64) -> std::io::Result<()> {
+    let front = Arc::new(UdpSocket::bind(listen)?);
+    let back = Arc::new(UdpSocket::bind(if target.starts_with('[') { "[::]:0" } else { "0.0.0.0:0" })?);
+    for socket in [&front, &back] {
+        set_buffers(socket);
+    }
+    let target: SocketAddr = target.parse().map_err(|_| std::io::Error::other("--to isn't an address and port"))?;
+    let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+    let due: Arc<(Mutex<BinaryHeap<Due>>, Condvar)> = Arc::new((Mutex::new(BinaryHeap::new()), Condvar::new()));
+    // Each way in
+    for up in [true, false] {
+        let (socket, air, client, due) = (Arc::clone(if up { &front } else { &back }), Arc::clone(&air), Arc::clone(&client), Arc::clone(&due));
+        thread::spawn(move || {
+            let mut rng = Rng::new(if up { 0x1357_9bdf } else { 0x2468_ace0 } ^ std::process::id() as u64);
+            let mut buffer = vec![0u8; 65536];
+            loop {
+                let Ok((count, from)) = socket.recv_from(&mut buffer) else { continue };
+                if up {
+                    *client.lock().unwrap_or_else(|p| p.into_inner()) = Some(from);
+                } else if from != target {
+                    continue;
+                }
+                // UDP and IP headers too
+                let Some(when) = air.schedule_datagram(up, count + 28, Instant::now(), extra_loss, &mut rng) else { continue };
+                let (queue, changed) = &*due;
+                queue.lock().unwrap_or_else(|p| p.into_inner()).push(Reverse((when, up, buffer[..count].to_vec())));
+                changed.notify_all();
+            }
+        });
+    }
+    // Out, each when it arrives
+    thread::spawn(move || {
+        let (queue, changed) = &*due;
+        loop {
+            let (when, up, bytes) = {
+                let mut queue = queue.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    match queue.peek() {
+                        Some(Reverse((when, _, _))) if *when <= Instant::now() => break queue.pop().unwrap().0,
+                        Some(Reverse((when, _, _))) => {
+                            let left = when.saturating_duration_since(Instant::now());
+                            queue = changed.wait_timeout(queue, left).unwrap_or_else(|p| p.into_inner()).0;
+                        }
+                        None => queue = changed.wait(queue).unwrap_or_else(|p| p.into_inner()),
+                    }
+                }
+            };
+            let _ = when;
+            if up {
+                let _ = back.send_to(&bytes, target);
+            } else if let Some(client) = *client.lock().unwrap_or_else(|p| p.into_inner()) {
+                let _ = front.send_to(&bytes, client);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Room for a frame's datagrams at a time
+fn set_buffers(socket: &UdpSocket) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF, SOL_SOCKET, setsockopt};
+        let size: i32 = 8 << 20;
+        for option in [SO_RCVBUF, SO_SNDBUF] {
+            unsafe { setsockopt(socket.as_raw_socket() as usize, SOL_SOCKET, option, (&raw const size).cast(), 4) };
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let size: libc::c_int = 8 << 20;
+        for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, option, (&raw const size).cast(), 4) };
+        }
+    }
+}
+
+fn proxy(listen: &str, target: &str, air: Arc<Air>, extra_loss: f64) -> std::io::Result<()> {
+    if let Err(error) = relay(listen, target, Arc::clone(&air), extra_loss) {
+        eprintln!("nectar-netsim: no datagrams: {error}");
+    }
     let listener = TcpListener::bind(listen)?;
     eprintln!("nectar-netsim: {listen} to {target}, {}", air.describe());
     for borrower in listener.incoming() {
@@ -144,7 +234,7 @@ fn proxy(listen: &str, target: &str, air: Arc<Air>) -> std::io::Result<()> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nectar-netsim --to <lender> [--listen <address>] [--profile <name>] [--attenuation-db <dB>] [--fade <seconds>,<dB>]\n       \
+        "usage: nectar-netsim --to <lender> [--listen <address>] [--profile <name>] [--attenuation-db <dB>] [--fade <seconds>,<dB>] [--udp-loss <percent>]\n       \
          nectar-netsim check <address>\n       nectar-netsim profiles"
     );
     process::exit(2);
@@ -189,7 +279,7 @@ fn main() {
     let mut listen = "127.0.0.1:43300".to_string();
     let mut target = None;
     let mut link = Link::by_name("measured").expect("the measured profile");
-    let (mut attenuation, mut fade) = (0.0, None);
+    let (mut attenuation, mut fade, mut udp_loss) = (0.0, None, 0.0);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let Some(value) = rest.next() else { usage() };
@@ -198,6 +288,7 @@ fn main() {
             "--to" => target = Some(value.clone()),
             "--profile" => link = Link::by_name(value).unwrap_or_else(|| usage()),
             "--attenuation-db" => attenuation = value.parse().unwrap_or_else(|_| usage()),
+            "--udp-loss" => udp_loss = value.parse::<f64>().unwrap_or_else(|_| usage()) / 100.0,
             "--fade" => {
                 let Some((period, depth)) = value.split_once(',') else { usage() };
                 fade = Some((period.parse().unwrap_or_else(|_| usage()), depth.parse().unwrap_or_else(|_| usage())));
@@ -206,7 +297,7 @@ fn main() {
         }
     }
     let Some(target) = target else { usage() };
-    if let Err(error) = proxy(&listen, &target, Arc::new(Air::new(link, attenuation, fade))) {
+    if let Err(error) = proxy(&listen, &target, Arc::new(Air::new(link, attenuation, fade)), udp_loss) {
         eprintln!("nectar-netsim: {error}");
         process::exit(1);
     }

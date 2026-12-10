@@ -50,6 +50,8 @@ pub struct Connection {
     /// Bytes that have gone out compressed, and the nanoseconds that took
     packed_bytes: AtomicU64,
     packing_nanos: AtomicU64,
+    /// The lender's address, which video frames by datagram come from
+    pub peer: Option<std::net::SocketAddr>,
 }
 
 /// What's waiting to go
@@ -129,7 +131,8 @@ pub fn get() -> Option<Arc<Connection>> {
             return None;
         }
     };
-    let remote = stream.peer_addr().is_ok_and(|peer| !peer.ip().is_loopback());
+    let peer = stream.peer_addr().ok();
+    let remote = peer.is_some_and(|peer| !peer.ip().is_loopback());
     let keep_uploads = env::var("NECTAR_VK_KEEP_UPLOADS").map_or(remote, |value| value == "1");
     // Copying is quicker than compressing where nothing crosses a link
     let packed = env::var("NECTAR_VK_PACK").map_or(remote, |value| value == "1");
@@ -160,6 +163,7 @@ pub fn get() -> Option<Arc<Connection>> {
         keep_stopped: AtomicBool::new(false),
         packed_bytes: AtomicU64::new(0),
         packing_nanos: AtomicU64::new(0),
+        peer,
     });
     let sending = Arc::clone(&connection);
     thread::spawn(move || sending.send_queue(writer));

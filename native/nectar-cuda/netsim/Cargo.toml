@@ -13,4 +13,7 @@ path = "src/main.rs"
 nectar-lending.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Media"] }
+windows-sys = { version = "0.60", features = ["Win32_Media", "Win32_Networking_WinSock"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

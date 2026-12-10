@@ -148,6 +148,104 @@ pub fn shader() -> Vec<u32> {
     s.finish()
 }
 
+/// Bytes of push constants of `to_bgra_shader`
+pub const TO_BGRA_PUSH_BYTES: u32 = 16;
+
+pub fn to_bgra_push_constants(width: u32, height: u32, coded_width: u32, coded_height: u32) -> [u32; 4] {
+    [width, height, coded_width, coded_height]
+}
+
+/// The other way, for a borrower that decodes on its GPU: NV12 back to 4 bytes a pixel, blue first, as
+/// `nv12_to_bgra` does on the CPU. Each invocation does 4 pixels across and 2 down, which share 2 pairs of
+/// chromas, in workgroups of `WORKGROUP`, so `groups` gives the dispatch for a picture of whole blocks.
+///
+/// ```text
+/// binding 0: the decoder's NV12, coded_width a row, luma then chroma
+/// binding 1: the picture, a word a pixel, `width` across
+/// push constants: u32 width, height, coded width, coded height
+/// ```
+pub fn to_bgra_shader() -> Vec<u32> {
+    let mut s = Shader::new();
+    s.workgroup(WORKGROUP);
+    let nv12 = s.storage_buffer(0);
+    let out = s.storage_buffer(1);
+    let uint = s.uint;
+    let push = s.push_constants(&[uint; 4]);
+    s.main(|s| {
+        let (gx, gy) = (s.invocation(0), s.invocation(1));
+        let [width, height, coded_width, coded_height] = std::array::from_fn(|index| s.read_push(&push, index as u32));
+        let (two, four, mask) = (s.u(2), s.u(4), s.u(255));
+        let x0 = s.mul(gx, four);
+        let y0 = s.mul(gy, two);
+        let (zero_i, top_i) = (s.i(0), s.i(255));
+        let byte = |s: &mut Shader, value: Id| -> Id {
+            let rounded = s.round(value);
+            let clamped = s.iclamp(rounded, zero_i, top_i);
+            s.as_uint(clamped)
+        };
+        let half = s.f(128.0);
+        let part = |s: &mut Shader, word: Id, index: u32| -> Id {
+            let shift = s.u(index * 8);
+            let moved = s.shr(word, shift);
+            let value = s.and(moved, mask);
+            s.to_float(value)
+        };
+        // The 2 pairs of chromas, a word after the luma
+        let plane = s.mul(coded_width, coded_height);
+        let chroma_row = s.mul(gy, coded_width);
+        let chroma_in_plane = s.add(chroma_row, x0);
+        let chroma_byte = s.add(plane, chroma_in_plane);
+        let chroma_at = s.shr(chroma_byte, two);
+        let chroma_word = s.read(nv12, chroma_at);
+        let mut pairs = Vec::new();
+        for pair in 0..2 {
+            let blue = part(s, chroma_word, pair * 2);
+            let red = part(s, chroma_word, pair * 2 + 1);
+            let blue = s.fsub(blue, half);
+            let red = s.fsub(red, half);
+            pairs.push((blue, red));
+        }
+        let [red_by, green_blue, green_red, blue_by] = [1.5748f32, 0.1873, 0.4681, 1.8556].map(|value| s.f(value));
+        let opaque = s.u(0xFF00_0000);
+        let (eight, sixteen) = (s.u(8), s.u(16));
+        for row in 0..2u32 {
+            let row_id = s.u(row);
+            let y = s.add(y0, row_id);
+            let luma_row = s.mul(y, coded_width);
+            let luma_byte = s.add(luma_row, x0);
+            let luma_at = s.shr(luma_byte, two);
+            let luma_word = s.read(nv12, luma_at);
+            let in_height = s.lt(y, height);
+            let out_row = s.mul(y, width);
+            for column in 0..4u32 {
+                let column_id = s.u(column);
+                let x = s.add(x0, column_id);
+                let luma = part(s, luma_word, column);
+                let (blue_c, red_c) = pairs[(column / 2) as usize];
+                let red_part = s.fmul(red_c, red_by);
+                let red = s.fadd(luma, red_part);
+                let green_from_blue = s.fmul(blue_c, green_blue);
+                let green_from_red = s.fmul(red_c, green_red);
+                let green = s.fsub(luma, green_from_blue);
+                let green = s.fsub(green, green_from_red);
+                let blue_part = s.fmul(blue_c, blue_by);
+                let blue = s.fadd(luma, blue_part);
+                let (red, green, blue) = (byte(s, red), byte(s, green), byte(s, blue));
+                let green = s.shl(green, eight);
+                let red = s.shl(red, sixteen);
+                let pixel = s.or(blue, green);
+                let pixel = s.or(pixel, red);
+                let pixel = s.or(pixel, opaque);
+                let in_width = s.lt(x, width);
+                let inside = s.both(in_width, in_height);
+                let at = s.add(out_row, x);
+                s.if_(inside, |s| s.write(out, at, pixel));
+            }
+        }
+    });
+    s.finish()
+}
+
 /// What the shader computes, on the CPU: for tests, and for a lender whose GPU can't
 pub fn bgra_to_nv12(pixels: &[u8], width: u32, height: u32, bgra: bool) -> Vec<u8> {
     let (coded_width, coded_height) = coded_size(width, height);
@@ -231,7 +329,12 @@ mod tests {
 
     #[test]
     fn the_shader_is_well_formed() {
-        let words = shader();
+        for words in [shader(), to_bgra_shader()] {
+            well_formed(&words);
+        }
+    }
+
+    fn well_formed(words: &[u32]) {
         assert_eq!(words[0], 0x0723_0203);
         let mut at = 5;
         while at < words.len() {

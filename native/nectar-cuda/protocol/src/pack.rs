@@ -2,10 +2,16 @@
 //! are copied from the frame before's, which are nearly the same. Blocks are at most BLOCK long.
 //!
 //! A packed block is sequences of: a token (the high 4 bits the literal count, the low 4 bits the
-//! match length less MIN_MATCH, 15 in either meaning more follows, in bytes of 255 and one under),
-//! the literals, then, unless the block ended, the match's offset as a little-endian base-128 number,
-//! 0 meaning the same offset as the last match in the block. Calls change a few values and keep the
-//! rest, so the same offset comes up again and again, and it's tried first.
+//! match length less MIN_MATCH, 15 in either meaning the rest follows as a little-endian base-128
+//! number), the literals, then, unless the block ended, the match's offset as a base-128 number too.
+//! Offsets 0 to 3 mean one of the last four of the block's matches, the latest first, and any other is
+//! the offset plus 3. Calls change a few values and keep the rest, so the same few offsets come up
+//! again and again, and they're tried first. Matches long enough to need more than 15 are often far
+//! longer, a frame's commands copied whole, which bytes of 255 at a time spent a byte on every 255 of.
+//!
+//! In a capture of The Witcher 3 (mostly its World Map, 1,074 MB), offsets were 46% of what was
+//! packed and runs of 255 another 24%, before both changed: 17% of matches were at one of the four
+//! offsets before the last, which was tried alone.
 //!
 //! The window is a ring, so nothing ever has to slide, which would stop the stream for as long as it took
 //! to copy. A block that wouldn't fit before the ring's end goes at its start, and what's above it is
@@ -27,13 +33,19 @@
 //! the batch may have found them. Unpacking checks its bounds: what comes off the network can only read
 //! this stream's own window.
 //!
-//! On a stream, each block is a u32 of its length times two, plus one if it's as it is, then its
-//! bytes (Writer and Reader).
+//! Then each batch's packed blocks are Huffman-coded, with codes of the batch's own (huffman.rs): a block
+//! splits into four streams, its tokens, literals, offsets and longer counts, and each is coded on its
+//! own, as tokens and offsets take few values most of the time and a byte each spends too much on them.
+//! In the capture above that took 15.9 MB to about 11.7. A batch goes uncoded where that saves nothing.
+//!
+//! On a stream, each piece is a u32 of its length times four plus its kind, then its bytes (Writer and
+//! Reader): a packed block, a block as it is, a batch's codes, or a packed block coded with them.
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use crate::huffman::{self, Code};
 use crate::pool::Pool;
 
 /// The most one block holds
@@ -117,30 +129,39 @@ fn source_of(at: usize, offset: usize, window: usize) -> usize {
     if offset <= at { at - offset } else { at + window - offset }
 }
 
-fn long_count(out: &mut Vec<u8>, mut left: usize) {
-    while left >= 255 {
-        out.push(255);
-        left -= 255;
-    }
-    out.push(left as u8);
-}
+/// Offsets that mean one of the recent ones
+const RECENT: usize = 4;
 
 #[inline(always)]
-fn sequence(out: &mut Vec<u8>, literals: &[u8], matched: Option<(usize, u32)>) {
+fn base128(out: &mut Vec<u8>, mut value: usize) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// The recent offsets, after a match at `offset`, which was recent[index] if it was one: it goes first
+#[inline(always)]
+fn remember(recent: &mut [usize; RECENT], index: Option<usize>, offset: usize) {
+    let index = index.unwrap_or(RECENT - 1);
+    recent.copy_within(0..index, 1);
+    recent[0] = offset;
+}
+
+/// Literals, then a match of this length and written offset, if the block hasn't ended
+#[inline(always)]
+fn sequence(out: &mut Vec<u8>, literals: &[u8], matched: Option<(usize, usize)>) {
     let long = matched.map_or(0, |(length, _)| length - MIN_MATCH);
     out.push(((literals.len().min(15) as u8) << 4) | long.min(15) as u8);
     if literals.len() >= 15 {
-        long_count(out, literals.len() - 15);
+        base128(out, literals.len() - 15);
     }
     out.extend_from_slice(literals);
-    if let Some((_, mut offset)) = matched {
-        while offset >= 0x80 {
-            out.push(offset as u8 | 0x80);
-            offset >>= 7;
-        }
-        out.push(offset as u8);
+    if let Some((_, written)) = matched {
+        base128(out, written);
         if long >= 15 {
-            long_count(out, long - 15);
+            base128(out, long - 15);
         }
     }
 }
@@ -190,7 +211,7 @@ impl Shared<'_> {
         let (bytes, window) = (self.history, self.history.len());
         let last_start = end.saturating_sub(12);
         let (mut scan, mut anchor, mut misses) = (start, start, 0usize);
-        let mut last_offset = 0;
+        let mut recent = [0usize; RECENT];
         let mut tried = false;
         while scan < last_start {
             if !tried && scan - start >= TRIAL {
@@ -201,12 +222,17 @@ impl Shared<'_> {
             }
             // scan is below last_start, 12 before the end
             let wanted = unsafe { word(bytes, scan) };
+            // The match, as (offset, which recent one it is, length)
             let mut found = None;
-            if last_offset != 0 {
-                let source = source_of(scan, last_offset, window);
+            for (index, &offset) in recent.iter().enumerate() {
+                if offset == 0 {
+                    break;
+                }
+                let source = source_of(scan, offset, window);
                 let room = self.room(source, scan, end);
                 if room >= MIN_MATCH && unsafe { word(bytes, source) } == wanted {
-                    found = Some((last_offset, 0, agree(bytes, source, scan, room)));
+                    found = Some((offset, Some(index), agree(bytes, source, scan, room)));
+                    break;
                 }
             }
             if found.is_none() {
@@ -217,18 +243,19 @@ impl Shared<'_> {
                     let length = agree(bytes, candidate, scan, room);
                     if length >= FAR_LEAST {
                         let offset = if candidate < scan { scan - candidate } else { scan + window - candidate };
-                        found = Some((offset, offset, length));
+                        found = Some((offset, None, length));
                     }
                 }
                 entry.store(scan as u32, Ordering::Relaxed);
             }
-            let Some((offset, written, length)) = found else {
+            let Some((offset, index, length)) = found else {
                 misses += 1;
                 scan += 1 + (misses >> 5);
                 continue;
             };
             misses = 0;
-            sequence(out, &bytes[anchor..scan], Some((length, written as u32)));
+            let written = index.unwrap_or(offset + RECENT - 1);
+            sequence(out, &bytes[anchor..scan], Some((length, written)));
             // A few of those passed over, so a later block can find them: only so many, as copying a
             // long match should cost little
             let stop = (scan + length).min(last_start);
@@ -237,7 +264,7 @@ impl Shared<'_> {
                 self.table[unsafe { slot(bytes, skipped) }].store(skipped as u32, Ordering::Relaxed);
                 skipped += SKIP;
             }
-            last_offset = offset;
+            remember(&mut recent, index, offset);
             scan += length;
             anchor = scan;
         }
@@ -297,6 +324,287 @@ impl Packer {
     }
 }
 
+/// A packed block's four streams
+const STREAMS: usize = 4;
+const TOKENS: usize = 0;
+const LITERALS: usize = 1;
+const OFFSETS: usize = 2;
+const COUNTS: usize = 3;
+
+/// What a piece on the stream is: the low two bits of its head
+const PACKED: u32 = 0;
+const RAW: u32 = 1;
+const CODES: u32 = 2;
+const CODED: u32 = 3;
+
+/// Order-0 entropy, in bits, of what these counts describe: what no code could beat
+fn entropy_bits(counts: &[u64; 256]) -> f64 {
+    let total: u64 = counts.iter().sum();
+    counts.iter().filter(|&&count| count > 0).map(|&count| count as f64 * (total as f64 / count as f64).log2()).sum()
+}
+
+/// A packed block's bytes, split into its streams, which are cleared first
+fn split(coded: &[u8], streams: &mut [Vec<u8>; STREAMS]) -> io::Result<()> {
+    streams.iter_mut().for_each(Vec::clear);
+    let mut at = 0;
+    let count = |at: &mut usize, value: usize, counts: &mut Vec<u8>| -> io::Result<usize> {
+        if value < 15 {
+            return Ok(value);
+        }
+        let before = *at;
+        let more = read_base128(coded, at)?;
+        counts.extend_from_slice(&coded[before..*at]);
+        Ok(15 + more)
+    };
+    loop {
+        let token = *coded.get(at).ok_or_else(bad)?;
+        at += 1;
+        streams[TOKENS].push(token);
+        let literals = count(&mut at, (token >> 4) as usize, &mut streams[COUNTS])?;
+        streams[LITERALS].extend_from_slice(coded.get(at..at + literals).ok_or_else(bad)?);
+        at += literals;
+        if at == coded.len() {
+            return Ok(());
+        }
+        let start = at;
+        read_base128(coded, &mut at)?;
+        streams[OFFSETS].extend_from_slice(&coded[start..at]);
+        count(&mut at, (token & 15) as usize, &mut streams[COUNTS])?;
+    }
+}
+
+/// The packed block that `split` made these streams of, appended to `out`; every stream must be used up
+fn join(streams: &[Vec<u8>; STREAMS], out: &mut Vec<u8>) -> io::Result<()> {
+    let [tokens, literals, offsets, counts] = streams;
+    let (mut literal, mut offset, mut count) = (0usize, 0usize, 0usize);
+    // A base-128 number's bytes, from one of the streams
+    let copy = |from: &[u8], at: &mut usize, out: &mut Vec<u8>| -> io::Result<usize> {
+        let start = *at;
+        let value = read_base128(from, at)?;
+        out.extend_from_slice(&from[start..*at]);
+        Ok(value)
+    };
+    for (index, &token) in tokens.iter().enumerate() {
+        out.push(token);
+        let mut length = (token >> 4) as usize;
+        if length == 15 {
+            length = 15 + copy(counts, &mut count, out)?;
+        }
+        out.extend_from_slice(literals.get(literal..literal.checked_add(length).ok_or_else(bad)?).ok_or_else(bad)?);
+        literal += length;
+        // The last sequence ends the block, with no match
+        if index + 1 < tokens.len() {
+            copy(offsets, &mut offset, out)?;
+            if token & 15 == 15 {
+                copy(counts, &mut count, out)?;
+            }
+        }
+    }
+    if tokens.is_empty() || literal != literals.len() || offset != offsets.len() || count != counts.len() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// The codes in use, one for each stream, or none for a stream that goes as it is. Both ends keep them
+/// from batch to batch, and a batch changes only those that it says.
+#[derive(Default)]
+struct Codes([Option<Code>; STREAMS]);
+
+/// What a batch does to a stream's code: on the stream, 0, 1 and its table, or 2
+enum Change {
+    Raw,
+    New(Box<Code>),
+    Keep,
+}
+
+impl Codes {
+    fn write(changes: &[Change; STREAMS], out: &mut Vec<u8>) {
+        for change in changes {
+            match change {
+                Change::Raw => out.push(0),
+                Change::New(code) => {
+                    out.push(1);
+                    code.write(out);
+                }
+                Change::Keep => out.push(2),
+            }
+        }
+    }
+
+    fn change(&mut self, changes: [Change; STREAMS]) {
+        for (code, change) in self.0.iter_mut().zip(changes) {
+            match change {
+                Change::Raw => *code = None,
+                Change::New(new) => *code = Some(*new),
+                Change::Keep => {}
+            }
+        }
+    }
+
+    fn read(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut at = 0;
+        for code in self.0.iter_mut() {
+            let kind = *bytes.get(at).ok_or_else(bad)?;
+            at += 1;
+            match kind {
+                0 => *code = None,
+                1 => {
+                    *code = Some(Code::read(bytes.get(at..).ok_or_else(bad)?)?);
+                    at += huffman::TABLE;
+                }
+                2 => {}
+                _ => return Err(bad()),
+            }
+        }
+        if at != bytes.len() {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
+    /// A block's streams, each as a base-128 count of its bytes, then, if it's coded, a base-128 count of
+    /// the coded bytes, then those bytes
+    fn encode(&self, streams: &[Vec<u8>; STREAMS], out: &mut Vec<u8>) {
+        for (code, stream) in self.0.iter().zip(streams) {
+            base128(out, stream.len());
+            match code {
+                Some(code) => {
+                    let mut coded = Vec::with_capacity(stream.len());
+                    code.encode(stream, &mut coded);
+                    base128(out, coded.len());
+                    out.extend_from_slice(&coded);
+                }
+                None => out.extend_from_slice(stream),
+            }
+        }
+    }
+
+    fn decode(&self, coded: &[u8], streams: &mut [Vec<u8>; STREAMS]) -> io::Result<()> {
+        let mut at = 0;
+        for (code, stream) in self.0.iter().zip(streams.iter_mut()) {
+            stream.clear();
+            let count = read_base128(coded, &mut at)?;
+            // No stream of a block is longer than a block's bytes, which bounds what a count can make it take
+            if count > 2 * BLOCK {
+                return Err(bad());
+            }
+            let length = match code {
+                Some(_) => read_base128(coded, &mut at)?,
+                None => count,
+            };
+            let bytes = coded.get(at..at.checked_add(length).ok_or_else(bad)?).ok_or_else(bad)?;
+            at += length;
+            match code {
+                Some(code) => code.decode(bytes, count, stream)?,
+                None => stream.extend_from_slice(bytes),
+            }
+        }
+        if at != coded.len() {
+            return Err(bad());
+        }
+        Ok(())
+    }
+}
+
+/// A batch's pieces, Huffman-coded if that saves anything: any change to the codes, then each piece, as
+/// (kind, bytes). Pieces are (bytes, whether they're packed). `codes` are those the other end has.
+fn code_batch(codes: &mut Codes, pieces: &[(Vec<u8>, bool)]) -> Option<Vec<(u32, Vec<u8>)>> {
+    let mut split_pieces = Vec::with_capacity(pieces.len());
+    let mut counts = [[0u64; 256]; STREAMS];
+    let mut before = 0u64;
+    for (bytes, packed) in pieces {
+        if !packed {
+            split_pieces.push(None);
+            continue;
+        }
+        let mut streams: [Vec<u8>; STREAMS] = Default::default();
+        split(bytes, &mut streams).ok()?;
+        for (stream, counts) in streams.iter().zip(counts.iter_mut()) {
+            for &byte in stream {
+                counts[byte as usize] += 1;
+            }
+        }
+        before += bytes.len() as u64;
+        split_pieces.push(Some(streams));
+    }
+    if before == 0 {
+        return None;
+    }
+    // Each stream's cheapest: the code it has, as it is, or a new code, table and all. A new code is
+    // built only when the kept one is a sixteenth or more over what the counts alone would cost.
+    let mut changes = [Change::Keep, Change::Keep, Change::Keep, Change::Keep];
+    let mut after = 0u64;
+    for ((change, code), counts) in changes.iter_mut().zip(&codes.0).zip(&counts) {
+        let raw: u64 = counts.iter().sum();
+        let kept = match code {
+            Some(code) => code.covers(counts).then(|| code.cost(counts)),
+            None => Some(raw),
+        };
+        let ideal = (entropy_bits(counts) / 8.0) as u64;
+        let mut best = kept.unwrap_or(u64::MAX);
+        if best > ideal + ideal / 16 + huffman::TABLE as u64
+            && let Some(new) = Code::build(counts)
+        {
+            let cost = new.cost(counts) + huffman::TABLE as u64;
+            if cost < best {
+                best = cost;
+                *change = Change::New(Box::new(new));
+            }
+        }
+        if raw + 1 < best {
+            best = raw;
+            *change = if code.is_none() { Change::Keep } else { Change::Raw };
+        }
+        after += best;
+    }
+    let changed = changes.iter().any(|change| !matches!(change, Change::Keep));
+    // The pieces' own counts come to a few bytes each
+    if after + 8 * pieces.len() as u64 + if changed { 4 + 4 * huffman::TABLE as u64 } else { 0 } >= before {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pieces.len() + 1);
+    if changed {
+        let mut table = Vec::new();
+        Codes::write(&changes, &mut table);
+        out.push((CODES, table));
+        codes.change(changes);
+    }
+    for ((bytes, _), streams) in pieces.iter().zip(&split_pieces) {
+        match streams {
+            Some(streams) => {
+                let mut coded = Vec::with_capacity(bytes.len());
+                codes.encode(streams, &mut coded);
+                out.push((CODED, coded));
+            }
+            None => out.push((RAW, bytes.clone())),
+        }
+    }
+    Some(out)
+}
+
+/// The reading end of `code_batch`: the codes in use, and what a coded block is put back into
+#[derive(Default)]
+struct Decoding {
+    codes: Codes,
+    streams: [Vec<u8>; STREAMS],
+    packed: Vec<u8>,
+}
+
+impl Decoding {
+    fn codes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.codes.read(bytes)
+    }
+
+    /// A coded block, as the packed block it was
+    fn block(&mut self, coded: &[u8]) -> io::Result<&[u8]> {
+        self.codes.decode(coded, &mut self.streams)?;
+        self.packed.clear();
+        join(&self.streams, &mut self.packed)?;
+        Ok(&self.packed)
+    }
+}
+
 /// One direction's unpacking end
 pub struct Unpacker {
     history: Vec<u8>,
@@ -316,13 +624,20 @@ impl Unpacker {
     }
 }
 
-fn read_count(coded: &[u8], from: &mut usize, mut value: usize) -> io::Result<usize> {
+/// A base-128 number, of at most 35 bits
+#[inline(always)]
+fn read_base128(coded: &[u8], from: &mut usize) -> io::Result<usize> {
+    let (mut value, mut shift) = (0usize, 0);
     loop {
         let byte = *coded.get(*from).ok_or_else(bad)?;
         *from += 1;
-        value = value.checked_add(byte as usize).ok_or_else(bad)?;
-        if byte != 255 {
+        value |= ((byte & 0x7F) as usize) << shift;
+        if byte < 0x80 {
             return Ok(value);
+        }
+        shift += 7;
+        if shift > 28 {
+            return Err(bad());
         }
     }
 }
@@ -344,7 +659,7 @@ impl Unpacker {
 
     /// Unpacks a block
     pub fn unpack(&mut self, coded: &[u8]) -> io::Result<&[u8]> {
-        let mut last_offset = 0;
+        let mut recent = [0usize; RECENT];
         let window = self.history.len();
         if self.at + BLOCK > window {
             self.at = 0;
@@ -358,7 +673,7 @@ impl Unpacker {
             from += 1;
             let mut literals = (token >> 4) as usize;
             if literals == 15 {
-                literals = read_count(coded, &mut from, 15)?;
+                literals = 15 + read_base128(coded, &mut from)?;
             }
             let source = coded.get(from..from.checked_add(literals).ok_or_else(bad)?).ok_or_else(bad)?;
             if to + literals > limit {
@@ -370,29 +685,21 @@ impl Unpacker {
             if from == coded.len() {
                 break;
             }
-            let (mut written, mut shift) = (0usize, 0);
-            loop {
-                let byte = *coded.get(from).ok_or_else(bad)?;
-                from += 1;
-                written |= ((byte & 0x7F) as usize) << shift;
-                if byte < 0x80 {
-                    break;
-                }
-                shift += 7;
-                if shift > 28 {
-                    return Err(bad());
-                }
-            }
-            let offset = if written == 0 { last_offset } else { written };
+            let written = read_base128(coded, &mut from)?;
+            let index = (written < RECENT).then_some(written);
+            let offset = match index {
+                Some(index) => recent[index],
+                None => written - (RECENT - 1),
+            };
             let mut length = (token & 15) as usize;
             if length == 15 {
-                length = read_count(coded, &mut from, 15)?;
+                length = 15 + read_base128(coded, &mut from)?;
             }
-            length += MIN_MATCH;
-            if offset == 0 || offset >= window || to + length > limit || (offset > to && !self.round) {
+            length = length.checked_add(MIN_MATCH).ok_or_else(bad)?;
+            if offset == 0 || offset >= window || length > BLOCK || to + length > limit || (offset > to && !self.round) {
                 return Err(bad());
             }
-            last_offset = offset;
+            remember(&mut recent, index, offset);
             let source = source_of(to, offset, window);
             if source < to {
                 if offset >= length {
@@ -421,6 +728,8 @@ impl Unpacker {
 pub struct PackedWriter<W: Write> {
     inner: W,
     packer: Option<Box<Packer>>,
+    /// The codes the other end has
+    codes: Codes,
     pending: Vec<u8>,
     /// Bytes that went out in blocks
     pub wrote: u64,
@@ -434,7 +743,7 @@ pub struct PackedWriter<W: Write> {
 
 impl<W: Write> PackedWriter<W> {
     pub fn new(inner: W) -> Self {
-        Self { inner, packer: None, pending: Vec::new(), wrote: 0, packing: 0, capture: None }
+        Self { inner, packer: None, codes: Codes::default(), pending: Vec::new(), wrote: 0, packing: 0, capture: None }
     }
 
     /// Keeps the first `most` bytes of what's packed from `from` on in `file`, as they were
@@ -463,18 +772,28 @@ impl<W: Write> PackedWriter<W> {
             }
         }
         let started = std::time::Instant::now();
-        let (inner, wrote) = (&mut self.inner, &mut self.wrote);
-        let mut writing = std::time::Duration::ZERO;
+        let mut pieces = Vec::with_capacity(BATCH);
         packer.pack_all(&self.pending, |body, packed| {
-            let began = std::time::Instant::now();
-            let head = (body.len() as u32) << 1 | !packed as u32;
-            inner.write_all(&head.to_le_bytes())?;
-            inner.write_all(body)?;
-            *wrote += body.len() as u64 + 4;
-            writing += began.elapsed();
+            pieces.push((body.to_vec(), packed));
             Ok(())
         })?;
-        self.packing += started.elapsed().saturating_sub(writing).as_nanos() as u64;
+        // Off unless NECTAR_PACK_HUFFMAN=1: it codes at only about 34 MB/s of packed bytes so far
+        static HUFFMAN: OnceLock<bool> = OnceLock::new();
+        let huffman = *HUFFMAN.get_or_init(|| std::env::var("NECTAR_PACK_HUFFMAN").is_ok_and(|value| value == "1"));
+        let coded = if huffman { code_batch(&mut self.codes, &pieces) } else { None };
+        self.packing += started.elapsed().as_nanos() as u64;
+        let plain = || pieces.iter().map(|(bytes, packed)| (if *packed { PACKED } else { RAW }, bytes));
+        let mut write = |kind: u32, body: &[u8]| -> io::Result<()> {
+            let head = (body.len() as u32) << 2 | kind;
+            self.inner.write_all(&head.to_le_bytes())?;
+            self.inner.write_all(body)?;
+            self.wrote += body.len() as u64 + 4;
+            Ok(())
+        };
+        match &coded {
+            Some(coded) => coded.iter().try_for_each(|(kind, body)| write(*kind, body))?,
+            None => plain().try_for_each(|(kind, body)| write(kind, body))?,
+        }
         self.pending.clear();
         Ok(())
     }
@@ -503,6 +822,7 @@ impl<W: Write> Write for PackedWriter<W> {
 pub struct PackedReader<R: Read> {
     inner: R,
     unpacker: Option<Box<Unpacker>>,
+    decoding: Decoding,
     block: Vec<u8>,
     at: usize,
     coded: Vec<u8>,
@@ -513,7 +833,7 @@ pub struct PackedReader<R: Read> {
 
 impl<R: Read> PackedReader<R> {
     pub fn new(inner: R) -> Self {
-        Self { inner, unpacker: None, block: Vec::new(), at: 0, coded: Vec::new(), came: 0, became: 0 }
+        Self { inner, unpacker: None, decoding: Decoding::default(), block: Vec::new(), at: 0, coded: Vec::new(), came: 0, became: 0 }
     }
 
     pub fn start(&mut self) {
@@ -537,18 +857,24 @@ impl<R: Read> Read for PackedReader<R> {
             let mut head = [0u8; 4];
             self.inner.read_exact(&mut head)?;
             let head = u32::from_le_bytes(head);
-            let length = (head >> 1) as usize;
+            let length = (head >> 2) as usize;
             if length > 2 * BLOCK {
                 return Err(bad());
             }
             self.coded.resize(length, 0);
             self.inner.read_exact(&mut self.coded)?;
             self.block.clear();
-            if head & 1 == 1 {
-                unpacker.raw(&self.coded)?;
-                self.block.extend_from_slice(&self.coded);
-            } else {
-                self.block.extend_from_slice(unpacker.unpack(&self.coded)?);
+            match head & 3 {
+                RAW => {
+                    unpacker.raw(&self.coded)?;
+                    self.block.extend_from_slice(&self.coded);
+                }
+                PACKED => self.block.extend_from_slice(unpacker.unpack(&self.coded)?),
+                CODES => self.decoding.codes(&self.coded)?,
+                _ => {
+                    let packed = self.decoding.block(&self.coded)?;
+                    self.block.extend_from_slice(unpacker.unpack(packed)?);
+                }
             }
             self.at = 0;
             self.came += length as u64 + 4;
@@ -820,6 +1146,194 @@ mod tests {
     }
 
     /// Run with --ignored --nocapture to see how fast it is
+    /// What a packed block's bytes went on: tokens, literals, offsets new and repeated, and longer counts
+    #[derive(Default)]
+    struct Spent {
+        tokens: usize,
+        literals: usize,
+        offsets: usize,
+        repeats: usize,
+        matches: usize,
+        counts: usize,
+        literal_bytes: Vec<u64>,
+        token_bytes: Vec<u64>,
+        /// Offsets by how many bytes they took
+        offset_sizes: [usize; 6],
+        /// Offsets the same as one of the three before the last
+        recent: usize,
+    }
+
+    impl Spent {
+        fn walk(&mut self, coded: &[u8]) {
+            if self.literal_bytes.is_empty() {
+                self.literal_bytes = vec![0; 256];
+                self.token_bytes = vec![0; 256];
+            }
+            let mut at = 0;
+            let count = |at: &mut usize, value: usize, spent: &mut usize| {
+                if value < 15 {
+                    return value;
+                }
+                let before = *at;
+                let more = read_base128(coded, at).unwrap();
+                *spent += *at - before;
+                15 + more
+            };
+            while at < coded.len() {
+                let token = coded[at];
+                at += 1;
+                self.tokens += 1;
+                self.token_bytes[token as usize] += 1;
+                let literals = count(&mut at, (token >> 4) as usize, &mut self.counts);
+                for &byte in &coded[at..at + literals] {
+                    self.literal_bytes[byte as usize] += 1;
+                }
+                self.literals += literals;
+                at += literals;
+                if at >= coded.len() {
+                    break;
+                }
+                let start = at;
+                let written = read_base128(coded, &mut at).unwrap();
+                self.matches += 1;
+                self.offsets += at - start;
+                self.offset_sizes[(at - start).min(5)] += 1;
+                match written {
+                    0 => self.repeats += 1,
+                    1..RECENT => self.recent += 1,
+                    _ => {}
+                }
+                count(&mut at, (token & 15) as usize, &mut self.counts);
+            }
+        }
+    }
+
+    /// Order-0 entropy, in bytes, of what these counts describe
+    fn entropy(counts: &[u64]) -> f64 {
+        let total: u64 = counts.iter().sum();
+        counts.iter().filter(|&&count| count > 0).map(|&count| count as f64 * (total as f64 / count as f64).log2()).sum::<f64>() / 8.0
+    }
+
+    /// A capture from NECTAR_VK_CAPTURE, packed as the borrower would, with where the bytes went. Run with
+    /// NECTAR_PACK_CAPTURE=<file> and --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn capture() {
+        let Some(path) = std::env::var_os("NECTAR_PACK_CAPTURE") else { return };
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let (mut packer, mut unpacker) = (Packer::default(), Unpacker::default());
+        let (mut total, mut coded, mut packing, mut raw) = (0usize, 0usize, 0.0, 0usize);
+        let mut spent = Spent::default();
+        // What order-0 coding with a batch's own tables would come to: each stream's entropy in the
+        // batch, plus 160 bytes a stream used for its table
+        let (mut estimate, mut streams_total) = (0.0f64, [0usize; 4]);
+        let (mut coding, mut decoding_time, mut entropy_coded, mut decoding) = (0.0, 0.0, 0usize, Decoding::default());
+        let mut test_codes = Codes::default();
+        let mut length = [0u8; 4];
+        while file.read_exact(&mut length).is_ok() {
+            let mut batch = vec![0u8; u32::from_le_bytes(length) as usize];
+            file.read_exact(&mut batch).unwrap();
+            let mut blocks = Vec::new();
+            let timer = std::time::Instant::now();
+            packer.pack_all(&batch, |body, packed| {
+                blocks.push((body.to_vec(), packed));
+                Ok(())
+            }).unwrap();
+            packing += timer.elapsed().as_secs_f64();
+            let timer = std::time::Instant::now();
+            let batch_coded = code_batch(&mut test_codes, &blocks);
+            coding += timer.elapsed().as_secs_f64();
+            match &batch_coded {
+                Some(pieces) => {
+                    let timer = std::time::Instant::now();
+                    let mut packed_blocks = blocks.iter().filter(|(_, packed)| *packed);
+                    for (kind, body) in pieces {
+                        entropy_coded += body.len() + 4;
+                        match *kind {
+                            CODES => decoding.codes(body).unwrap(),
+                            CODED => assert!(decoding.block(body).unwrap() == packed_blocks.next().unwrap().0, "a coded block didn't decode"),
+                            _ => {}
+                        }
+                    }
+                    decoding_time += timer.elapsed().as_secs_f64();
+                }
+                None => entropy_coded += blocks.iter().map(|(body, _)| body.len() + 4).sum::<usize>(),
+            }
+            let mut back = Vec::with_capacity(batch.len());
+            let mut counts = vec![[0u64; 256]; 4];
+            for (body, packed) in &blocks {
+                if *packed {
+                    for (stream, bytes) in streams(body).iter().enumerate() {
+                        for &byte in bytes {
+                            counts[stream][byte as usize] += 1;
+                        }
+                        streams_total[stream] += bytes.len();
+                    }
+                } else {
+                    estimate += body.len() as f64;
+                }
+            }
+            for stream in &counts {
+                let raw: u64 = stream.iter().sum();
+                if raw > 0 {
+                    estimate += (entropy(stream) + 160.0).min(raw as f64);
+                }
+            }
+            for (body, packed) in &blocks {
+                coded += body.len();
+                if *packed {
+                    spent.walk(body);
+                    back.extend_from_slice(unpacker.unpack(body).unwrap());
+                } else {
+                    raw += body.len();
+                    unpacker.raw(body).unwrap();
+                    back.extend_from_slice(body);
+                }
+            }
+            assert!(back == batch, "a batch didn't come back the same");
+            // Each 64 MB on its own, to tell one part of a capture from another
+            if (total + batch.len()) >> 26 != total >> 26 {
+                println!("  to {:4.0} MB: {:5.2} MB packed so far", (total + batch.len()) as f64 / 1e6, coded as f64 / 1e6);
+            }
+            total += batch.len();
+        }
+        let mb = |bytes: usize| bytes as f64 / 1e6;
+        println!("{:.0} MB to {:.1} MB ({:.1}%), packing at {:.0} MB/s; {:.1} MB went as it was", mb(total), mb(coded), coded as f64 * 100.0 / total as f64, mb(total) / packing, mb(raw));
+        println!(
+            "tokens {:.1} MB (order-0 {:.1}), literals {:.1} MB (order-0 {:.1}), offsets {:.1} MB, longer counts {:.1} MB",
+            mb(spent.tokens),
+            entropy(&spent.token_bytes) / 1e6,
+            mb(spent.literals),
+            entropy(&spent.literal_bytes) / 1e6,
+            mb(spent.offsets),
+            mb(spent.counts)
+        );
+        println!(
+            "{} matches, {} at the last offset, {} at one of the three before; offsets of 1 to 5 bytes: {:?}",
+            spent.matches, spent.repeats, spent.recent, &spent.offset_sizes[1..]
+        );
+        println!(
+            "streams: tokens {:.1} MB, literals {:.1} MB, offsets {:.1} MB, counts {:.1} MB; with each batch's own order-0 tables about {:.1} MB",
+            mb(streams_total[0]),
+            mb(streams_total[1]),
+            mb(streams_total[2]),
+            mb(streams_total[3]),
+            estimate / 1e6
+        );
+        println!(
+            "Huffman-coded by batch: {:.1} MB, coding at {:.0} MB/s and decoding at {:.0} MB/s of what was packed",
+            mb(entropy_coded),
+            mb(coded) / coding,
+            mb(coded) / decoding_time
+        );
+    }
+
+    fn streams(coded: &[u8]) -> [Vec<u8>; 4] {
+        let mut streams: [Vec<u8>; STREAMS] = Default::default();
+        split(coded, &mut streams).unwrap();
+        streams
+    }
+
     #[test]
     #[ignore]
     fn speed() {

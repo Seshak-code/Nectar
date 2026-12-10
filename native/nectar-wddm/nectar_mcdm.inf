@@ -1,0 +1,58 @@
+; nectar_mcdm.inf: Nectar's compute-only WDDM driver (MCDM), for a root-enumerated device standing for a
+; borrowed GPU. ComputeAccelerator is the class Microsoft's MCDM guidelines give.
+;
+; Test-signed only, in a virtual machine with test signing on: see README.md.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = ComputeAccelerator
+ClassGuid   = {F01A9D53-3FF6-48D2-9F97-C8A7004BE10C}
+Provider    = %Nectar%
+DriverVer   = 12/08/2026,0.1.0.0
+CatalogFile = nectar_mcdm.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nectar_mcdm.sys = 1
+
+[Manufacturer]
+%Nectar% = Nectar, NTamd64.10.0...19041
+
+[Nectar.NTamd64.10.0...19041]
+%DeviceDesc% = NectarMcdm_Install, Root\NectarCompute
+
+[NectarMcdm_Install]
+CopyFiles = NectarMcdm_Files
+
+[NectarMcdm_Files]
+nectar_mcdm.sys
+
+[NectarMcdm_Install.HW]
+AddReg = NectarMcdm_Hardware
+
+; The borrowed GPU's memory, which the borrower service sets before starting the device
+[NectarMcdm_Hardware]
+HKR,, DedicatedMemoryMB, %REG_DWORD%, 8192
+
+[NectarMcdm_Install.Services]
+AddService = NectarMcdm, 0x00000002, NectarMcdm_Service
+
+[NectarMcdm_Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1               ; kernel driver
+StartType     = 3               ; on demand
+ErrorControl  = 1               ; normal
+ServiceBinary = %13%\nectar_mcdm.sys
+
+[Strings]
+Nectar      = "Nectar"
+Disk        = "Nectar driver files"
+DeviceDesc  = "Borrowed GPU (Nectar)"
+ServiceName = "Nectar compute-only GPU driver"
+REG_DWORD   = 0x00010001

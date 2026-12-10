@@ -32,6 +32,8 @@
 //! such as logits, does not shrink under LZ4 (99.6% and 100.4% of their size), and weights
 //! cross once anyway (UPLOAD).
 
+pub mod fec;
+pub mod huffman;
 pub mod pack;
 pub mod pool;
 
@@ -42,7 +44,7 @@ use std::{mem, ptr, slice};
 pub const MAGIC: &[u8; 8] = b"NECTARCU";
 /// 7: the link check, and the control connection names the profile. 6: the hello may carry a
 /// challenge (lending). 5: version 4 could compress messages.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 /// The borrower's hello value: a connection that carries CUDA calls
 pub const HELLO_CUDA: i32 = 0;

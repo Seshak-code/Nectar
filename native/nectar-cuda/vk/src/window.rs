@@ -107,6 +107,12 @@ mod platform {
         (surface.platform == VK_ICD_WSI_PLATFORM_WIN32).then_some(Window(surface.window))
     }
 
+    impl Window {
+        pub fn handle(&self) -> HWND {
+            self.0
+        }
+    }
+
     impl Show for Window {
         fn size(&self) -> (u32, u32) {
             let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };

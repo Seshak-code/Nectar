@@ -61,7 +61,7 @@ Decided 2026-11-05. Nectar is one app for lending a GPU over the air. The user c
 2. `nectar_vk.dll` records commands locally. Nothing crosses the network while a frame is drawn.
 3. The commands, and the mapped memory the game changed, go up with the submit. Memory the GPU can't write isn't fetched back first.
 4. The lender renders into ordinary images. On present, the frame goes to the card's video encoder as H.264 (`vkwire/src/video_encode.rs`) where the lender has one and the borrower a decoder. Otherwise it's coded by compute shaders on the same GPU (`vkwire/src/frame_shader.rs`), or by `vkwire/src/frame.rs` on the CPU where that can't be done.
-5. The frame comes back, and the borrower decodes it and draws it in the game's window. Two are on their way at a time, and the quality follows how long frames take to code and to arrive.
+5. The frame comes back, and the borrower decodes it and draws it in the game's window: as video on its own GPU where it can, which also shows it there (`vkwire/src/video_decode_vk.rs`, `vk/src/local_video.rs`), otherwise on the CPU. Two are on their way at a time, and the quality follows how long frames take to code and to arrive.
 
 **Why a codec of Nectar's own first:** it needs nothing installed and no vendor's hardware, so it works on any lender and borrower, and it can be tested here. A hardware encoder should beat it where one exists; that's the next step, with UDP and error correction for frames, once real frames over the air show how much it matters.
 

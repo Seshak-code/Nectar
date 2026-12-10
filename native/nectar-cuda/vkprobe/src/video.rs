@@ -3,11 +3,12 @@
 //! at once, and close to what went in; a key frame must be enough for a decoder that has seen nothing.
 
 use std::ffi::CStr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{mem, process, ptr};
 
 use nectar_vk_sys::*;
 use nectar_vk_wire::video_decode::Decoder;
+use nectar_vk_wire::video_decode_vk::{self, GpuDecoder, decode_families};
 use nectar_vk_wire::video_encode::{DEVICE_EXTENSIONS, Encoder, encode_family};
 use nectar_vk_wire::video_shader::{self, PUSH_BYTES};
 
@@ -39,6 +40,12 @@ pub unsafe fn run(gipa: PFN_vkGetInstanceProcAddr, instance: VkInstance, physica
         i!(vkGetPhysicalDeviceQueueFamilyProperties, PFN_vkGetPhysicalDeviceQueueFamilyProperties)(physical, &mut count, families.as_mut_ptr());
         let work = families.iter().position(|family| family.queueFlags & VK_QUEUE_COMPUTE_BIT != 0).unwrap_or_else(|| stop("no compute queue")) as u32;
         println!("video        encoding on queue family {encode}, converting on {work}");
+        // Decoding on the same GPU too, as a borrower with one would
+        let gpu = decode_families(&find_instance, physical);
+        match gpu {
+            Some((decode, compute)) => println!("video        decoding on the GPU too: queue family {decode}, colours on {compute}"),
+            None => println!("video        this GPU doesn't decode H.264 with Vulkan Video, so only Media Foundation decodes"),
+        }
 
         let priority = 1.0f32;
         let queue_info = |family: u32| VkDeviceQueueCreateInfo {
@@ -49,13 +56,25 @@ pub unsafe fn run(gipa: PFN_vkGetInstanceProcAddr, instance: VkInstance, physica
             queueCount: 1,
             pQueuePriorities: &priority,
         };
-        let queues = [queue_info(work), queue_info(encode)];
-        let extensions: Vec<_> = DEVICE_EXTENSIONS.iter().map(|name| name.as_ptr()).collect();
+        let mut wanted = vec![work, encode];
+        if let Some((decode, compute)) = gpu {
+            wanted.extend([decode, compute]);
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        let queues: Vec<_> = wanted.iter().map(|&family| queue_info(family)).collect();
+        let mut names: Vec<&CStr> = DEVICE_EXTENSIONS.to_vec();
+        if gpu.is_some() {
+            names.extend(video_decode_vk::DEVICE_EXTENSIONS);
+        }
+        names.sort_unstable();
+        names.dedup();
+        let extensions: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
         let device_info = VkDeviceCreateInfo {
             sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             pNext: ptr::null(),
             flags: 0,
-            queueCreateInfoCount: if work == encode { 1 } else { 2 },
+            queueCreateInfoCount: queues.len() as u32,
             pQueueCreateInfos: queues.as_ptr(),
             enabledLayerCount: 0,
             ppEnabledLayerNames: ptr::null(),
@@ -75,6 +94,11 @@ pub unsafe fn run(gipa: PFN_vkGetInstanceProcAddr, instance: VkInstance, physica
         let (mut work_queue, mut encode_queue) = (ptr::null_mut(), ptr::null_mut());
         f!(vkGetDeviceQueue, PFN_vkGetDeviceQueue)(device, work, 0, &mut work_queue);
         f!(vkGetDeviceQueue, PFN_vkGetDeviceQueue)(device, encode, 0, &mut encode_queue);
+        let queue_of = |family: u32| {
+            let mut queue = ptr::null_mut();
+            f!(vkGetDeviceQueue, PFN_vkGetDeviceQueue)(device, family, 0, &mut queue);
+            queue
+        };
 
         let mut properties: VkPhysicalDeviceMemoryProperties = mem::zeroed();
         i!(vkGetPhysicalDeviceMemoryProperties, PFN_vkGetPhysicalDeviceMemoryProperties)(physical, &mut properties);
@@ -241,6 +265,11 @@ pub unsafe fn run(gipa: PFN_vkGetInstanceProcAddr, instance: VkInstance, physica
             let mut encoder = Encoder::new(&find_instance, &find_device, physical, device, encode, encode_queue, frame_width, frame_height).unwrap_or_else(|error| stop(&error));
             let made = timer.elapsed().as_secs_f64() * 1000.0;
             let mut decoder = Decoder::new(frame_width, frame_height).unwrap_or_else(|error| stop(&error));
+            let mut on_gpu = gpu.map(|(decode, compute)| {
+                GpuDecoder::new(&find_instance, &find_device, physical, device, (decode, queue_of(decode)), (compute, queue_of(compute)), frame_width, frame_height)
+                    .unwrap_or_else(|error| stop(&format!("the GPU decoder: {error}")))
+            });
+            let mut gpu_shown = vec![0u8; frame_width as usize * frame_height as usize * 4];
             println!("video        {frame_width}x{frame_height}: encoder ready in {made:.0} ms, {} bytes of headers", encoder.headers().len());
             let length = frame_width as usize * frame_height as usize * 4;
             let mut shown = vec![0u8; length];
@@ -249,6 +278,9 @@ pub unsafe fn run(gipa: PFN_vkGetInstanceProcAddr, instance: VkInstance, physica
                 for quality in [90, 70, 50, 30] {
                     let (mut convert_ms, mut encode_ms, mut decode_ms, mut bytes, mut worst, mut key_bytes) = (0.0, 0.0, 0.0, 0usize, f64::MAX, 0usize);
                     let (decoding, colours) = (decoder.decoding, decoder.colours);
+                    let (mut gpu_ms, mut gpu_worst, mut gpu_against_cpu) = (0.0, f64::MAX, f64::MAX);
+                    let gpu_split = on_gpu.as_ref().map(|on_gpu| (on_gpu.decoding, on_gpu.colours));
+                    let gpu_steps = on_gpu.as_ref().map_or([Duration::ZERO; 4], |on_gpu| on_gpu.steps);
                     for index in 0..FRAMES {
                         // Each frame moves on from the last, as a game's do, so each is told from its neighbours
                         let original = picture(frame_width as usize, frame_height as usize, frames * 6, noisy);
@@ -282,6 +314,21 @@ pub unsafe fn run(gipa: PFN_vkGetInstanceProcAddr, instance: VkInstance, physica
                         }
                         decode_ms += timer.elapsed().as_secs_f64() * 1000.0;
                         worst = worst.min(psnr(&original, &shown));
+                        if let Some(on_gpu) = on_gpu.as_mut() {
+                            let timer = Instant::now();
+                            match on_gpu.decode(&coded, &mut gpu_shown) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    println!("FAIL video: frame {index} at quality {quality} gave no picture on the GPU when it came");
+                                    failed = true;
+                                    continue;
+                                }
+                                Err(error) => stop(&format!("the GPU decoder: {error}")),
+                            }
+                            gpu_ms += timer.elapsed().as_secs_f64() * 1000.0;
+                            gpu_worst = gpu_worst.min(psnr(&original, &gpu_shown));
+                            gpu_against_cpu = gpu_against_cpu.min(psnr(&shown, &gpu_shown));
+                        }
                     }
                     let count = FRAMES as f64;
                     let later = (FRAMES - (key_bytes > 0) as usize).max(1);
@@ -300,6 +347,30 @@ pub unsafe fn run(gipa: PFN_vkGetInstanceProcAddr, instance: VkInstance, physica
                     if worst < least {
                         println!("FAIL video: a picture came back at {worst:.1} dB, under {least}");
                         failed = true;
+                    }
+                    if on_gpu.is_some() {
+                        let (decoding, colours) = on_gpu.as_ref().zip(gpu_split).map_or((0.0, 0.0), |(on_gpu, (decoding, colours))| {
+                            ((on_gpu.decoding - decoding).as_secs_f64() * 1000.0 / count, (on_gpu.colours - colours).as_secs_f64() * 1000.0 / count)
+                        });
+                        println!(
+                            "video                 on the GPU: decode and colours {:.2} ms ({decoding:.2} decoding, {colours:.2} colours), worst {gpu_worst:.1} dB, and {gpu_against_cpu:.1} dB from Media Foundation's",
+                            gpu_ms / count
+                        );
+                        if let Some(on_gpu) = on_gpu.as_ref() {
+                            let step = |index: usize| (on_gpu.steps[index] - gpu_steps[index]).as_secs_f64() * 1000.0 / count;
+                            println!(
+                                "video                 the GPU's own time: decoding {:.2} ms, copying out {:.2} ms, colours {:.2} ms, copying back {:.2} ms",
+                                step(0),
+                                step(1),
+                                step(2),
+                                step(3)
+                            );
+                        }
+                        // Both decode the same stream, so they differ only by rounding
+                        if gpu_worst < least || gpu_against_cpu < 40.0 {
+                            println!("FAIL video: the GPU's pictures came back at {gpu_worst:.1} dB, {gpu_against_cpu:.1} dB from Media Foundation's");
+                            failed = true;
+                        }
                     }
                 }
             }
@@ -326,6 +397,21 @@ pub unsafe fn run(gipa: PFN_vkGetInstanceProcAddr, instance: VkInstance, physica
             if !matches!(decoder.decode(&coded, &mut shown), Ok(true)) || psnr(&original, &shown) < 28.0 {
                 println!("FAIL video: the decoder that was there didn't take the key frame");
                 failed = true;
+            }
+            if let Some(mut on_gpu) = on_gpu.take() {
+                if !matches!(on_gpu.decode(&coded, &mut gpu_shown), Ok(true)) || psnr(&original, &gpu_shown) < 28.0 {
+                    println!("FAIL video: the GPU decoder didn't take the key frame");
+                    failed = true;
+                }
+                // A new one, which has seen nothing
+                let mut fresh = GpuDecoder::new(&find_instance, &find_device, physical, device, gpu.map(|(decode, _)| (decode, queue_of(decode))).unwrap(), gpu.map(|(_, compute)| (compute, queue_of(compute))).unwrap(), frame_width, frame_height)
+                    .unwrap_or_else(|error| stop(&format!("the GPU decoder: {error}")));
+                if !matches!(fresh.decode(&coded, &mut gpu_shown), Ok(true)) || psnr(&original, &gpu_shown) < 28.0 {
+                    println!("FAIL video: a new GPU decoder didn't start from a key frame");
+                    failed = true;
+                }
+                fresh.destroy();
+                on_gpu.destroy();
             }
             encoder.destroy();
         }

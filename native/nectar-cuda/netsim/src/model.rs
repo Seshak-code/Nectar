@@ -5,6 +5,9 @@
 //! layer is short, and now and then one exhausts its retries and waits for TCP. Packets arrive in
 //! order, as TCP delivers them.
 //!
+//! Datagrams share the air with the stream, but aren't held for each other: one that runs out of retries
+//! is lost rather than waited for, and jitter can reorder them.
+//!
 //! Attenuation lowers the signal, which lowers the modulation the radios can hold, which lowers the
 //! rate and raises the loss and jitter. The table is the usual shape for 802.11ax at 160 MHz with
 //! two streams. It's an estimate: only `measured` at no attenuation comes from real radios.
@@ -199,6 +202,40 @@ impl Air {
     }
 }
 
+impl Air {
+    /// When a datagram of `bytes` handed over at `now` arrives, or None if it's lost: when the Wi-Fi layer
+    /// runs out of retries, which TCP would wait out, or by `extra_loss` on top, to try losses on
+    pub fn schedule_datagram(&self, up: bool, bytes: usize, now: Instant, extra_loss: f64, rng: &mut Rng) -> Option<Instant> {
+        let link = &self.link;
+        let rate = if up { link.up_mb_s } else { link.down_mb_s };
+        if rng.next() < extra_loss {
+            return None;
+        }
+        if rate == 0.0 {
+            return Some(now);
+        }
+        let state = state(link, self.attenuation_at(now));
+        let mut direction = (if up { &self.up } else { &self.down }).lock().unwrap_or_else(|p| p.into_inner());
+        let mut airtime = bytes as f64 / (rate * state.rate_share * 1e6);
+        let mut extra = 0.0;
+        let mut lost = false;
+        if rng.next() < state.retry {
+            airtime *= 2.0;
+            extra += 0.0005 + rng.next() * 0.0015;
+            lost = rng.next() < 0.02;
+        }
+        // It took the air either way
+        let start = direction.free_at.max(now);
+        direction.free_at = start + Duration::from_secs_f64(airtime);
+        if lost {
+            return None;
+        }
+        let one_way = (link.rtt_ms + state.extra_rtt_ms) * 0.5e-3;
+        let jitter = (link.jitter_ms + state.extra_jitter_ms) * 1e-3 * rng.next();
+        Some(direction.free_at + Duration::from_secs_f64(one_way + jitter + extra))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +312,26 @@ mod tests {
         let air = Air::new(Link::by_name("measured").unwrap(), 5.0, Some((8.0, 10.0)));
         assert!((air.attenuation_at(air.started) - 5.0).abs() < 1e-9);
         assert!((air.attenuation_at(air.started + Duration::from_secs(4)) - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn datagrams_are_lost_now_and_then_and_share_the_air() {
+        let air = Air::new(Link::by_name("busy").unwrap(), 0.0, None);
+        let mut rng = rng();
+        let now = Instant::now();
+        let arrivals: Vec<Option<Instant>> = (0..20_000).map(|_| air.schedule_datagram(false, 1228, now, 0.0, &mut rng)).collect();
+        let lost = arrivals.iter().filter(|arrival| arrival.is_none()).count();
+        // busy sends 8% again, and 2% of those run out of retries: about 0.16%
+        assert!((10..=80).contains(&lost), "{lost} of 20000 lost");
+        // 20000 of 1228 bytes at 20 MB/s is over a second of air, which the stream then waits behind
+        let last = arrivals.iter().flatten().max().unwrap();
+        assert!(*last - now > Duration::from_millis(1100));
+        assert!(air.schedule(false, 1000, now, &mut rng) >= *last - Duration::from_millis(30));
+        let mut lossy = 0;
+        for _ in 0..10_000 {
+            lossy += air.schedule_datagram(true, 100, now, 0.05, &mut rng).is_none() as usize;
+        }
+        assert!((400..=600).contains(&lossy), "{lossy}");
     }
 
     #[test]

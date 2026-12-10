@@ -43,6 +43,7 @@ use nectar_vk_wire::{COMMANDS, thunks};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cache::{Cache, Hash};
+use crate::datagrams;
 
 type GetProcAddr = unsafe extern "system" fn(u64, *const c_char) -> *const c_void;
 type MapMemory = unsafe extern "system" fn(u64, u64, u64, u64, u32, *mut *mut c_void) -> i32;
@@ -549,6 +550,8 @@ struct VideoJob {
     nv12: u64,
     quality: u32,
     key: bool,
+    /// The share of datagrams the borrower has lost lately, if it knows
+    loss: Option<f64>,
 }
 
 enum Job {
@@ -594,16 +597,19 @@ struct Coder {
     thread: JoinHandle<()>,
     /// The device its video encoder is on, if it has one
     video_device: u64,
+    /// The stream its frames go by datagram on, if they can
+    tag: Option<u32>,
 }
 
 /// The card's encoder, and what's held while its queue is in use
 struct Video(video_encode::Encoder, Arc<Mutex<()>>);
 
 impl Coder {
-    fn new(out: Out, video: Option<Video>, video_device: u64) -> Self {
+    fn new(out: Out, video: Option<Video>, video_device: u64, tag: Option<u32>) -> Self {
         let (jobs, received) = channel::<Job>();
         let thread = thread::spawn(move || {
             let mut encoder = Encoder::default();
+            let mut frames = 0u32;
             let mut video = video;
             for job in received {
                 let job = match job {
@@ -626,7 +632,14 @@ impl Coder {
                         let _ = match coded {
                             Ok((coded, key)) => {
                                 let mut w = Writer::new();
-                                w.u32(job.arrived.elapsed().as_micros() as u32).u32(coding.elapsed().as_micros() as u32).u8(key as u8).bytes(coded);
+                                w.u32(job.arrived.elapsed().as_micros() as u32).u32(coding.elapsed().as_micros() as u32).u8(key as u8);
+                                // By datagram once the borrower's hello has come, its answer then only saying which
+                                frames = frames.wrapping_add(1);
+                                if tag.is_some_and(|tag| datagrams::send(tag, frames, coded, job.loss, key)) {
+                                    w.u8(1).u32(frames).u32(coded.len() as u32);
+                                } else {
+                                    w.u8(0).bytes(coded);
+                                }
                                 answer(&out, job.request, 0, job.deferred, w.as_slice())
                             }
                             Err(error) => {
@@ -662,11 +675,14 @@ impl Coder {
                 unsafe { encoder.destroy() };
             }
         });
-        Self { jobs, thread, video_device }
+        Self { jobs, thread, video_device, tag }
     }
 
     /// Ends once the frames it has are done
     fn finish(self) {
+        if let Some(tag) = self.tag {
+            datagrams::unregister(tag);
+        }
         drop(self.jobs);
         let _ = self.thread.join();
     }
@@ -1036,6 +1052,8 @@ impl Session {
     /// VIDEO_OPEN: an encoder for a swapchain's frames, on a thread of its own as the other coder is
     fn video_open(&mut self, loader: &Loader, r: &mut Reader, request: u32, out: &Out) -> io::Result<()> {
         let (key, device, width, height) = (r.u64()?, r.u64()?, r.u32()?, r.u32()?);
+        let (by_datagram, tag, token) = (r.u8()? == 1, r.u32()?, r.u64()?);
+        let tag = (by_datagram && datagrams::available()).then_some(tag);
         let device = self.ids.get(&device).copied().unwrap_or(0);
         let instance = self.instances.last().copied().unwrap_or(0);
         let Some((physical, family, queue_lock)) = self.video.get(&device).map(|video| (video.physical, video.family, Arc::clone(&video.queue))) else {
@@ -1062,12 +1080,19 @@ impl Session {
         };
         match made {
             Ok(encoder) => {
-                eprintln!("vulkan: frames of {width}x{height} go as H.264 from the card's encoder");
-                if let Some(before) = self.coders.insert(key, Coder::new(Arc::clone(out), Some(Video(encoder, queue_lock)), device)) {
+                let way = if tag.is_some() { ", by datagram" } else { "" };
+                eprintln!("vulkan: frames of {width}x{height} go as H.264 from the card's encoder{way}");
+                if let Some(before) = self.coders.remove(&key) {
                     before.finish();
                 }
+                if let Some(tag) = tag {
+                    datagrams::register(tag, token);
+                }
+                self.coders.insert(key, Coder::new(Arc::clone(out), Some(Video(encoder, queue_lock)), device, tag));
                 let deferred = std::mem::take(&mut self.deferred);
-                answer(out, request, 0, deferred, &family.to_le_bytes())
+                let mut w = Writer::new();
+                w.u32(family).u8(tag.is_some() as u8);
+                answer(out, request, 0, deferred, w.as_slice())
             }
             Err(error) => {
                 eprintln!("vulkan: no video for frames of {width}x{height}: {error}");
@@ -1081,6 +1106,8 @@ impl Session {
         let arrived = Instant::now();
         let (key, buffer, device, fence) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
         let (quality, key_frame) = (r.u32()?, r.u8()? != 0);
+        let loss = r.u32()?;
+        let loss = (loss <= 10_000).then(|| loss as f64 / 10_000.0);
         let device = self.ids.get(&device).copied().unwrap_or(0);
         let fence = self.ids.get(&fence).copied().unwrap_or(0);
         let nv12 = self.ids.get(&buffer).copied().unwrap_or(0);
@@ -1091,7 +1118,7 @@ impl Session {
             return self.fail(request, VK_ERROR_FEATURE_NOT_PRESENT, out);
         }
         let deferred = std::mem::take(&mut self.deferred);
-        let job = Job::Video(VideoJob { arrived, request, deferred, wait, device, fence, nv12, quality, key: key_frame });
+        let job = Job::Video(VideoJob { arrived, request, deferred, wait, device, fence, nv12, quality, key: key_frame, loss });
         if self.coders.get(&key).is_none_or(|coder| coder.jobs.send(job).is_err()) {
             return self.fail(request, VK_ERROR_FEATURE_NOT_PRESENT, out);
         }
@@ -1357,7 +1384,7 @@ impl Session {
             return self.fail(request, VK_ERROR_FEATURE_NOT_PRESENT, out);
         };
         let deferred = std::mem::take(&mut self.deferred);
-        let coder = self.coders.entry(key).or_insert_with(|| Coder::new(Arc::clone(out), None, 0));
+        let coder = self.coders.entry(key).or_insert_with(|| Coder::new(Arc::clone(out), None, 0, None));
         let job = FrameJob { arrived, request, deferred, wait, device, fence, pixels, width, height, quality, coded_on_gpu };
         if coder.jobs.send(Job::Frame(job)).is_err() {
             return self.fail(request, VK_ERROR_FEATURE_NOT_PRESENT, out);
